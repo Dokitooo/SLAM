@@ -29,8 +29,8 @@ int main(void)
     check("nowhere", BASE "module=\neip_in_module=0\nstack_mods=SigExt\n", "doesn't exist", "SigExt");
     check("gpu", BASE "module=nvd3dum.dll\n", "graphics driver", "");
     check("overlay", BASE "module=RTSSHooks.dll\n", "overlay", "");
-    check("stack", BASE "module=nba2k14.exe\nstack_mods=BodyHook\nnotes=BodyHook: building body for player 23\n", "BodyHook was involved", "BodyHook");
-    check("nearstack", BASE "module=nba2k14.exe\nhooked_near_stack=CrowdTune\n", "CrowdTune was involved", "CrowdTune");
+    check("stack", BASE "module=nba2k14.exe\nstack_mods=BodyHook\nnotes=BodyHook: building body for player 23\n", "BodyHook was running when the game crashed", "BodyHook");
+    check("nearstack", BASE "module=nba2k14.exe\nhooked_near_stack=CrowdTune\n", "CrowdTune hooks a game function that was running", "CrowdTune");
     check("badexe", BASE "module=nba2k14.exe\nexe_ts=12345678\n", "not the usual version", "");
     check("startup", BASE "module=nba2k14.exe\ngame_ready=0\n", "while starting", "");
     check("null", BASE "module=nba2k14.exe\naccess=read\ntarget=00000010\n", "wasn't there", "");
@@ -44,11 +44,11 @@ int main(void)
     check("files-null-body", BASE "module=nba2k14.exe\naccess=write\ntarget=00000084\n", "changed game file", "");
     check("files-mod", BASE "module=CrowdTune.asi\nmodule_mod=CrowdTune\nmodule_is_slam_mod=1\n", "inside the mod", "CrowdTune");
     g_tail = "\r\n[findings]\r\nlog|BodyHook|3|[22:10:01] cloth: ERROR rebuild failed\r\n[/findings]\r\n";
-    check("log-only", BASE "module=KERNELBASE.dll\n", "BodyHook reported a problem", "BodyHook");
+    check("log-only", BASE "module=KERNELBASE.dll\n", "BodyHook wrote warning lines", "BodyHook");
     g_tail = "\r\n[findings]\r\nlog|SLAM|3|[22:10:01] hooks: conflict\r\n[/findings]\r\n";
     check("log-slam", BASE "module=KERNELBASE.dll\n", "no clear cause", "");
     g_tail = "\r\n[findings]\r\nlog|Redir|2|[22:10:01] ERROR x\r\nlog|SLAM|2|[22:10:01] WARNING y\r\n[/findings]\r\n";
-    check("log-mixed", BASE "module=KERNELBASE.dll\n", "Redir reported a problem", "Redir");
+    check("log-mixed", BASE "module=KERNELBASE.dll\n", "Redir wrote warning lines", "Redir");
     g_tail = "\r\n[findings]\r\nlog|A|2|ERROR x\r\nlog|B|2|ERROR y\r\n[/findings]\r\n";
     check("log-two", BASE "module=KERNELBASE.dll\n", "no clear cause", "");
     g_tail = "";
@@ -59,7 +59,7 @@ int main(void)
     check("cloth-old", BASE "module=nba2k14.exe\neip=0045AC55\nhooked_near_stack=BodyHook\nmods=BodyHook 2.1\n", "fixed in BodyHook 2.2.1", "");
     check("cloth-new", BASE "module=nba2k14.exe\neip=00459F04\nmods=BodyHook 2.2.1\n", "cloth simulation", "BodyHook");
     check("global", BASE "module=nba2k14.exe\neip=0056EC46\ngame_ready=0\n", "global.iff", "");
-    check("missing", BASE "module=nba2k14.exe\neip=006B6796\naccess=read\ntarget=00000000\nfiles_failed=animgraph_bodyup.iff\n", "missing or could not be opened: animgraph_bodyup.iff", "");
+    check("missing", BASE "module=nba2k14.exe\neip=006B6796\naccess=read\ntarget=00000000\nfiles_failed=animgraph_bodyup.iff\n", "could not open this session: animgraph_bodyup.iff", "");
     check("meter", BASE "module=meter_core.dll\neip=41A4A079\neip_in_module=1\nextra_dlls=meter_core.dll:75000:s,dinput8_next.dll:3C000:g,dinput8.dll:36A000:g\n", "shot meter", "");
     check("meter-nomod", BASE "module=\neip_in_module=0\nstack_mods=CurvedShotMeter\nextra_dlls=meter_core.dll:7B000:s,CurvedShotMeter.asi:20000:g\n", "shot meter", "");
     check("wrapper", BASE "module=d3d9.dll\nextra_dlls=d3d9.dll:3F7000:g,dxgi.dll:500000:g\n", "graphics wrapper", "");

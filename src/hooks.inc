@@ -33,6 +33,8 @@ typedef struct HookTarget {
     int iat;                        /* 1 = an import-table slot of nba2k14.exe (target = slot address) */
     int off;                        /* 1 = no live link left: the original code / slot value is back */
     char what[64];                  /* iat: "KERNEL32.dll!CreateFileA" */
+    u8 ob[8], hb[8];                /* 1.2.0: the target's first bytes before SLAM's hook / with it (inline hooks) */
+    int outside;                    /* 1.2.0: something outside SLAM hooked over SLAM's hook (reported once; SLAM leaves it) */
 } HookTarget;
 
 typedef struct PatchRec {
@@ -130,9 +132,16 @@ static int chain_add(HookTarget *t, SlamMod *m, void *detour, void **original)
     *original = n->thunk;                                   /* before the chain goes live */
     InterlockedExchange((volatile LONG *)&t->head, (LONG)detour);
     if (t->off) {                                           /* the redirect was taken out: put it back */
-        if (t->iat) { u32 nv = (u32)t->entry; write_bytes((u32)t->target, (const u8 *)&nv, 4); }
-        else MH_EnableHook(t->target);
-        t->off = 0;
+        /* 1.2.0: only if nothing outside SLAM hooked the original since - never write over someone else's hook */
+        if (t->iat) {
+            if (*(volatile u32 *)t->target == (u32)t->tramp) { u32 nv = (u32)t->entry; write_bytes((u32)t->target, (const u8 *)&nv, 4); t->off = 0; }
+        } else if (b_same(t->target, t->ob, 5) && MH_EnableHook(t->target) == MH_OK) t->off = 0;
+        if (t->off) {
+            n->live = 0; InterlockedExchange((volatile LONG *)&t->head, (LONG)n->next);
+            slog("hooks: %s: %s %08X was hooked by something outside SLAM in the meantime - not hooked again (it would break that hook)",
+                 owner_name(m), t->iat ? t->what : "function", (u32)t->target);
+            return SLAM_ERR_CONFLICT;
+        }
     }
     for (o = n->link; o; o = o->link)
         if (o->live && o->owner != &g_core) {      /* SLAM's own links (file trail) are not worth a line */
@@ -172,6 +181,7 @@ static int hook_add(SlamMod *m, void *target, void *detour, void **original)
             return SLAM_ERR_HOOK;
         }
         t->head = t->tramp;
+        memcpy(t->ob, target, 8);
         st = MH_EnableHook(target);
         if (st != MH_OK) {
             slog("hooks: %s could not enable the hook at %08X (MinHook: %s)", owner_name(m), (u32)target, MH_StatusToString(st));
@@ -179,6 +189,7 @@ static int hook_add(SlamMod *m, void *target, void *detour, void **original)
             LeaveCriticalSection(&g_hookLock);
             return SLAM_ERR_HOOK;
         }
+        memcpy(t->hb, target, 8);
         g_targets[g_targetN++] = t;
         if (t->foreign) slog("hooks: %08X was already redirected by something outside SLAM - %s is chained in front of it", (u32)target, owner_name(m));
     }
@@ -255,9 +266,11 @@ static int hook_remove(SlamMod *m, void *target, void *detour)
         r = SLAM_OK;
         for (o = t->nodes; o && !o->live; o = o->link) ;
         if (!o) {                       /* nobody hooks it any more: give the game its original code back */
-            if (t->iat) { u32 ov = (u32)t->tramp; write_bytes((u32)t->target, (const u8 *)&ov, 4); }
-            else MH_DisableHook(t->target);
-            t->off = 1;
+            /* 1.2.0: something outside SLAM hooked over SLAM's hook: its trampoline jumps into SLAM's relay, so the relay
+               stays (it now just passes through to the original) - taking it out would crash that hook */
+            if (t->iat) {
+                if (*(volatile u32 *)t->target == (u32)t->entry) { u32 ov = (u32)t->tramp; write_bytes((u32)t->target, (const u8 *)&ov, 4); t->off = 1; }
+            } else if (b_same(t->target, t->hb, 5)) { MH_DisableHook(t->target); t->off = 1; }
         }
         break;
     }
@@ -363,20 +376,48 @@ static int patch_remove(SlamMod *m, void *addrp)
     return r;
 }
 
-/* every 10 s: has something outside SLAM written over a mod's patch or an import hook? (logged once each) */
+/* 1.2.0: who owns an address, for the log: "Foo.asi", "d3d9.dll" or loose memory (another hook's trampoline) */
+static void addr_owner(u32 a, char *out, int cap)
+{
+    HMODULE h = mod_of(a); char path[MAX_PATH];
+    if (h && GetModuleFileNameA(h, path, MAX_PATH)) s_cpy(out, s_base(path), cap);
+    else s_cpy(out, "memory outside any module (a hook made by a mod or tool)", cap);
+}
+/* where a jump at p goes (0 = not a jump) */
+static u32 jump_dest(const u8 *p)
+{
+    if (p[0] == 0xE9) return (u32)p + 5 + *(const u32 *)(p + 1);
+    if (p[0] == 0xEB) return (u32)p + 2 + (u32)(int)(signed char)p[1];
+    if (p[0] == 0xFF && p[1] == 0x25 && mem_readable((void *)*(const u32 *)(p + 2), 4)) return **(const u32 *const *)(p + 2);
+    if (p[0] == 0x68 && p[5] == 0xC3) return *(const u32 *)(p + 1);
+    return 0;
+}
+
+/* every 10 s (and once before the start-up list): has something outside SLAM written over a mod's patch, an import
+ * hook or a function hook? Reported once each, with the module that did it when it can be told.
+ * 1.1.4 put changed import slots back - that silently switched off the other mod's hook. 1.2.0 leaves everything as it
+ * is (the other hook normally calls SLAM's chain as its "original", so both keep working) and only reports. */
 static void patches_verify(void)
 {
-    int k;
+    int k; char who[MAX_PATH];
     EnterCriticalSection(&g_hookLock);
     for (k = 0; k < g_targetN; k++) {
-        HookTarget *t = g_targets[k]; u32 now;
-        if (!t->iat || t->off || t->foreign == 2) continue;
-        now = *(volatile u32 *)t->target;
-        if (now != (u32)t->entry) {
-            u32 nv = (u32)t->entry;
-            slog("WARNING the import %s was changed by something outside SLAM (now %08X) - put back", t->what, now);
-            write_bytes((u32)t->target, (const u8 *)&nv, 4);
-            t->foreign = 2;                                   /* report once */
+        HookTarget *ht = g_targets[k]; u32 now;
+        if (ht->off || ht->outside) continue;
+        if (ht->iat) {
+            now = *(volatile u32 *)ht->target;
+            if (now == (u32)ht->entry) continue;
+            ht->outside = 1; ht->foreign = 2;
+            addr_owner(now, who, sizeof who);
+            slog("hooks: the import %s (used by %s) was re-pointed by %s (now %08X) - left as it is (normal: that hook runs first, "
+                 "then SLAM's chain)", ht->what, ht->nodes ? owner_name(ht->nodes->owner) : "?", who, now);
+        } else {
+            if (b_same(ht->target, ht->hb, 5)) continue;
+            ht->outside = 1; if (!ht->foreign) ht->foreign = 1;
+            now = jump_dest((const u8 *)ht->target);
+            if (now) addr_owner(now, who, sizeof who); else s_cpy(who, "something outside SLAM", sizeof who);
+            slog("hooks: function %08X (hooked by %s) was also hooked by %s - left as it is (normal: both run)", (u32)ht->target,
+                 ht->nodes ? owner_name(ht->nodes->owner) : "?", who);
         }
     }
     for (k = 0; k < g_patchN; k++) {
@@ -384,9 +425,16 @@ static void patches_verify(void)
         if (!p->live || p->overwritten) continue;
         for (i = 0; i < p->len; i++)
             if (((u8 *)p->addr)[i] != p->bytes[i]) {
+                u32 dst = i < 8 ? jump_dest((u8 *)p->addr) : 0;
                 p->overwritten = 1;
-                slog("WARNING %s's patch at %08X (%u bytes) was changed by something outside SLAM (byte +%X is %02X, expected %02X)",
-                     owner_name(p->owner), p->addr, p->len, i, ((u8 *)p->addr)[i], p->bytes[i]);
+                if (dst) addr_owner(dst, who, sizeof who); else s_cpy(who, "something outside SLAM", sizeof who);
+                /* 1.2.0: only a jump into another module is proof that someone else wrote here; data the game itself
+                   rewrites (tables, settings) also "changes" - that is normal and not shown to the player */
+                if (dst) slog("note: %s's patch at %08X (%u bytes) now holds a jump into %s (byte +%X is %02X, expected %02X)",
+                              owner_name(p->owner), p->addr, p->len, who, i, ((u8 *)p->addr)[i], p->bytes[i]);
+                else slog("note: %s's patch at %08X (%u bytes) changed after it was written (byte +%X is %02X, expected %02X) - "
+                          "usually the game updating its own data there; only a problem if that part of %s stops working",
+                          owner_name(p->owner), p->addr, p->len, i, ((u8 *)p->addr)[i], p->bytes[i], owner_name(p->owner));
                 break;
             }
     }

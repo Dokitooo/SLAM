@@ -1,8 +1,8 @@
-> **Download:** [SLAM_v1.1.4.zip](https://github.com/Dokitooo/SLAM/releases/download/v1.1.4/SLAM_v1.1.4.zip) (latest release) ·
-> [SLAM_v1.1.4_Extras.zip](https://github.com/Dokitooo/SLAM/releases/download/v1.1.4/SLAM_v1.1.4_Extras.zip) (`SLAM.asi`, HelloSLAM) ·
+> **Download:** [SLAM_v1.2.0.zip](https://github.com/Dokitooo/SLAM/releases/download/v1.2.0/SLAM_v1.2.0.zip) (latest release) ·
+> [SLAM_v1.2.0_Extras.zip](https://github.com/Dokitooo/SLAM/releases/download/v1.2.0/SLAM_v1.2.0_Extras.zip) (`SLAM.asi`, HelloSLAM) ·
 > [all releases](https://github.com/Dokitooo/SLAM/releases)
 
-# SLAM 1.1.4 — Script Loader & Add-on Manager for NBA 2K14 (PC)
+# SLAM 1.2.0 — Script Loader & Add-on Manager for NBA 2K14 (PC)
 
 SLAM loads mods for NBA 2K14, the way CLEO does for GTA San Andreas. Mods like **BodyHook**,
 **CrowdTune**, **NosebleedCam** and **SigExt** need it. It also writes a crash report when the
@@ -35,7 +35,7 @@ Then put SLAM mods into `SLAM\`, each mod in its own folder:
         CrowdTune\CrowdTune.asi
 ```
 
-Want to check that it works? From `SLAM_v1.1.4_Extras.zip`, copy `Extras\SLAM\HelloSLAM` into your `SLAM\` folder: it's a
+Want to check that it works? From `SLAM_v1.2.0_Extras.zip`, copy `Extras\SLAM\HelloSLAM` into your `SLAM\` folder: it's a
 small example mod that only writes `SLAM\HelloSLAM\HelloSLAM.log` (delete it afterwards).
 
 Start the game. `SLAM\SLAM.log` lists what was loaded. `SLAM\SLAM.ini` is created on the first
@@ -53,7 +53,7 @@ its own loader) or another mod:
   `CurvedShotMeter.asi` and its `CurvedShotMeter\` folder: SLAM 1.0.2 starts it by itself.
 
 **Already use another ASI loader** (e.g. Ultimate ASI Loader as `winmm.dll` or `d3d9.dll`)?
-Don't use SLAM's `dinput8.dll`. Put `Extras\SLAM.asi` from `SLAM_v1.1.4_Extras.zip` into your `scripts\` folder instead, and
+Don't use SLAM's `dinput8.dll`. Put `Extras\SLAM.asi` from `SLAM_v1.2.0_Extras.zip` into your `scripts\` folder instead, and
 keep `SLAM\SLAMCrash.exe` as above.
 
 ## NBA 2K14 in Program Files
@@ -109,13 +109,20 @@ coordinate their changes with other mods.
 ## ReShade, ENB, SweetFX, FXAA
 
 Put the wrapper's `d3d9.dll` next to `nba2k14.exe`, beside SLAM's `dinput8.dll`. SLAM doesn't touch it.
-**A `dxgi.dll` in the game folder is the usual problem**: NBA 2K14 is Direct3D 9 and never needs one, but Windows'
-`d3d9.dll` loads `dxgi.dll` while Direct3D starts. A second ReShade (`d3d9.dll` + `dxgi.dll`) or SweetFX's
-SMAA/FXAA injector `dxgi.dll` (SweetFX packs ship one next to their `d3d9.dll`) then sits inside Direct3D 9 and the
-game crashes or never shows its window. Since 1.1.4 SLAM keeps any known graphics wrapper named `dxgi.dll` out
-(ReShade, ENB, SweetFX/SMAA/FXAA injector): Windows' own `dxgi.dll` is used in its place. Nothing is moved or
-deleted. `SLAM.log` says what it found ("graphics: d3d9.dll in the game folder: SweetFX ..."). DXVK and unknown
-files are left exactly as they are. `[Graphics] OneWrapper=0` in `SLAM.ini` = load the `dxgi.dll` anyway.
+
+A `dxgi.dll` in the game folder as well? Then it depends on what it is (1.2.0, `[Graphics] Wrappers=Auto`, the default):
+
+| `d3d9.dll` | `dxgi.dll` | What SLAM does |
+|---|---|---|
+| ReShade or ENB | ReShade or ENB | uses only `d3d9.dll` - two ReShades in one game crash it |
+| SweetFX, FXAA, anything else | SweetFX, ReShade, ... | **both load**, as without SLAM |
+| - | anything | it loads, as without SLAM |
+
+Want something else? In `SLAM\SLAM.ini`, `[Graphics]`: `Wrappers=Both` = always load both, `Wrappers=One` = never load a
+graphics `dxgi.dll` (the 1.1.4 rule). An old `OneWrapper=0` still means "load both". **SLAM never changes this line
+itself** - if your change seems to undo itself, look at the start-up list or `SLAM.log`: SLAM 1.2.0 tells you when you
+edited the wrong `SLAM.ini`, when Windows keeps a hidden copy of it (VirtualStore, game in Program Files), or when the
+file has `[Graphics]` twice. Nothing is ever moved or deleted. DXVK and unknown files are left alone.
 SweetFX's `d3d9.dll` needs the DirectX End-User Runtime (`d3dx9_43.dll`) - without it the game does not start at
 all, with or without SLAM.
 
@@ -124,17 +131,37 @@ all, with or without SLAM.
 For 3 seconds after the game window appears, the top left shows what SLAM loaded:
 
 ```
-SLAM 1.1.4
-BodyHook 1.19.9      SLAM
-CrowdTune 1.5.1      SLAM
+SLAM 1.2.0
+BodyHook 2.2.2       SLAM
+ScoreHUD 1.0         SLAM
 SomeOldMod           plain .asi
 Broken.asi           FAILED to load
 1 conflict - see SLAM\SLAM.log
+! ScoreHUD needs CrowdTune - not installed
+! BodyHook.asi is in two folders - one copy skipped
+details: SLAM\SLAM.log (NOTICE lines)
 ```
 
 **SLAM** = a SLAM mod that started fine. **plain .asi** = a normal .asi mod (not made for SLAM).
-Red = didn't load or didn't start (the reason is in `SLAM.log`). Turn the list off with
-`[Overlay] Show=0` in `SLAM\SLAM.ini`.
+Red = didn't load or didn't start (the reason is in `SLAM.log`).
+
+**Lines with `!`** (new in 1.2.0) = something will not work as you expect, in plain words: a mod missing something
+it needs, two mods that don't work together, the same mod installed twice, an old file left from an older install,
+a setting in `SLAM.ini` that is ignored. Red = fix it, amber = check it, grey `i` = just so you know. The full
+explanation (what to do) is in `SLAM\SLAM.log` - search for `NOTICE`. When there are such lines the list stays
+10 seconds. The checks cost nothing while you play (they run once at start).
+
+Turn the list off with `[Overlay] Show=0` in `SLAM\SLAM.ini` (it still shows when there is a problem, unless
+`ShowProblems=0`).
+
+**Known problems list: `SLAM\compat.txt`.** SLAM reads it at start. Anyone can add a line (mod makers, you):
+
+```
+conflict: OldScoreboard.asi, NewScoreboard | both draw the score bug - use one
+needs: ScoreHUD, BodyHook>=2.2
+old: SigExt < 1.10.3 | crash after MyCAREER games, fixed in 1.10.3
+file: CurvedShotMeter.asi | old shot meter install - use the ShotMeter V2.2 SLAM zip only
+```
 
 ## Settings: `SLAM\SLAM.ini`
 
@@ -158,10 +185,11 @@ Ask=1            ; game in Program Files: offer the fix at start (0 = don't ask)
 
 [Overlay]
 Show=1           ; list of loaded mods at the top left when the game starts
-Seconds=3        ; for how long
+Seconds=3        ; for how long (10 when there is a problem)
+ShowProblems=1   ; show the list when SLAM finds a problem, even with Show=0
 
 [Graphics]
-OneWrapper=1     ; a graphics wrapper as dxgi.dll in the game folder (ReShade/ENB/SweetFX) is kept out (0 = load it)
+Wrappers=Auto    ; ReShade/ENB as d3d9.dll AND dxgi.dll: only d3d9.dll. Both = always load both, One = never a dxgi.dll
 ```
 
 Delete `SLAM.ini` to get the defaults back. Settings an older `SLAM.ini` doesn't have yet are added to it
@@ -242,9 +270,13 @@ Each SLAM mod also writes its own log to `SLAM\<Mod>\<Mod>.log`.
 | "SLAM is too old" window | Install the latest SLAM. |
 | A mod is listed as `FAILED` in `SLAM.log` | The line says why; error 126 = a DLL the mod needs is missing (put it next to the `.asi`). |
 | `CONFLICT` lines in `SLAM.log` | Two mods change the same thing. Use only one of them, or ask the authors. |
+| A setting in `SLAM.ini` "goes back" by itself | SLAM never rewrites your values. Read the `NOTICE` lines in `SLAM.log` / the start-up list: wrong `SLAM.ini` (the right one is `SLAM\SLAM.ini`, next to `SLAM.log`), a hidden Windows copy (VirtualStore), or a section written twice. |
+| SweetFX / ReShade `dxgi.dll` "not loaded" | 1.2.0 loads it unless `d3d9.dll` is ReShade/ENB too. Want both anyway: `[Graphics] Wrappers=Both`. |
+| The game starts slower | `SLAM.log`: "start-up: ... the mods' own start code N ms ... (slowest: X)" and "its start took N ms" lines show which mod takes the time. |
+| A mod works alone but not with other mods | Look for `!` lines at start and `NOTICE` / `hooks:` lines in `SLAM.log` - SLAM names the other mod when it can. |
 | Keyboard/controller stops working | Make sure the system's `dinput8.dll` is fine. A renamed `dinput8_next.dll` from another mod may be the cause; move it out to test. |
 
 ---
 
-SLAM 1.1.4 — © 2026 Alexiconn2K — free and open source (BSD 2-Clause, see `LICENSE.txt`).
+SLAM 1.2.0 — © 2026 Alexiconn2K — free and open source (BSD 2-Clause, see `LICENSE.txt`).
 Uses MinHook by Tsuda Kageyu (BSD 2-Clause). Mod makers: see `SDK\SDK.md`.

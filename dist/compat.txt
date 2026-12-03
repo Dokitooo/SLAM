@@ -1,0 +1,22 @@
+# SLAM compat.txt - known problems between mods. SLAM reads it once at start and shows a "!" line in the
+# start-up list when a rule matches (the full text goes to SLAM\SLAM.log, search for NOTICE).
+#
+# This file comes with SLAM and is replaced by SLAM updates. Your own rules: put them in compat_user.txt
+# (same folder, same format) - SLAM reads both.
+#
+#   conflict: A, B | text      A and B are both installed
+#   needs: A, B | text         A is installed but B is not (B>=1.2 = at least that version)
+#   old: A < 1.2.3 | text      A is older than 1.2.3
+#   file: path\name | text     this file is in the game folder (leftovers of an old install)
+#
+# A, B = a SLAM mod name (as in the start-up list), an .asi file name, or a .dll file name.
+# "| text" is optional: what the player should do. Lines starting with # or ; are notes.
+
+# fixed crashes - updating is the fix
+old: BodyHook < 2.2.1 | bench cloth crash (0045AC55) fixed in BodyHook 2.2.1 - update
+old: SigExt < 1.10.3 | crash after MyCAREER games (006172C0) fixed in SigExt 1.10.3 / NBA2K27 ANIMATIONS 1.3.1 - update
+
+# old shot meter installs: use only the ShotMeter V2.2 SLAM zip (everything under SLAM\)
+file: CurvedShotMeter.asi | an old shot meter install in the game folder - remove it, keep only the ShotMeter V2.2 SLAM version under SLAM\
+file: dinput8_shotmeter_previous.dll | left by an old shot meter install - remove it
+file: CurvedShotMeter\meter_core.dll | an old shot meter folder next to nba2k14.exe - remove it, keep only the one under SLAM\

@@ -7,9 +7,9 @@ cd "$(dirname "$0")"
 : "${MGW:?set MGW to the mingw-w64-headers folder}"; : "${GEN:?set GEN to the folder with the generated _mingw.h}"
 OBJ=../build/obj; OUT=../bin/examples; mkdir -p $OBJ
 INC="-imsvc $GEN -imsvc $MGW/crt -imsvc $MGW/include -imsvc $MGW/defaults/include"
-CF="--target=i686-pc-windows-msvc /c /O2 /GS- /Zl /W3 -D_X86_ -fgnuc-version=4.2.1 $INC -I../sdk"
+CF="--target=i686-pc-windows-msvc /c /O2 /GS- /Zl /W3 -D_X86_ -DSLAM_NO_CRT -fgnuc-version=4.2.1 $INC -I../sdk"
 llvm-dlltool -m i386 -k -d kernel32.def -l $OBJ/ex_kernel32.lib
-for m in HelloSLAM:HelloSLAM ModTemplate:MyMod; do
+for m in HelloSLAM:HelloSLAM ModTemplate:MyMod HudTemplate:MyHud; do
   dir=${m%%:*}; name=${m##*:}
   mkdir -p $OUT/$name
   clang-cl $CF /Fo$OBJ/ex_$name.obj $dir/$name.c

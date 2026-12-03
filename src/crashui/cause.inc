@@ -305,8 +305,9 @@ static int known_crash(const CauseFacts *fx, const CauseExtra *cx, CauseResult *
     }
     /* the game's file loader on a record that was overwritten - broken (often RED MC-edited) file */
     if ((eip >= 0xDD3000 && eip < 0xDD3200) || eip == 0xDA83E3 || eip == 0xDA6EC0 || eip == 0xDA51EE || (eip >= 0xD9B600 && eip < 0xD9B700)) {
-        head(r, 2, "The game loaded a broken game file (its file loader crashed).", 0, 0);
-        say(r, "Usually an edited HUD, arena/floor, shoe, player-create or face file." NL);
+        if (cx->nf) head(r, 2, "The game's file loader crashed - most likely on one of the changed game files below.", 0, 0);
+        else head(r, 1, "The game's file loader crashed (a broken game file is the usual reason; none of your changed files was seen this time).", 0, 0);
+        say(r, "In earlier reports this was an edited HUD, arena/floor, shoe, player-create or face file." NL);
         if (cx->nf) { say(r, "Changed files loaded this session:" NL); cx_file_lines(r, cx, 4); *filesShown = 1; }
         tryit(r);
         tip(r, "Put back the original of the first file above, then the next, until it stops.");
@@ -449,12 +450,13 @@ static void cause_guess(const CauseFacts *fx, const CauseExtra *cx, CauseResult 
         goto extras;
     }
 
-    /* 4. a graphics wrapper in the game folder (ReShade / ENB / DXVK ...) */
-    if (wrapper && (c_ieq(mod, "d3d9.dll") || c_ieq(mod, "dxgi.dll") || c_istarts(mod, "d3d9sweet") || (!inModule && !stackMods[0]))) {
-        head(r, 1, "The crash is in the graphics wrapper in your game folder (ReShade / ENB / similar d3d9.dll or dxgi.dll).", 0, 0);
-        if (wrapD3d && wrapDxgi) say(r, "There are two of them (d3d9.dll and dxgi.dll) - two ReShades crash the game." NL);
+    /* 4. inside the graphics wrapper in the game folder (ReShade / ENB / DXVK ...): only when the crash IS in its code */
+    if (wrapper && (c_ieq(mod, "d3d9.dll") || c_ieq(mod, "dxgi.dll") || c_istarts(mod, "d3d9sweet"))) {
+        head(r, 2, "The crash happened inside the graphics wrapper in your game folder (", mod, ").");
+        if (wrapD3d && wrapDxgi) say(r, "Two of them were loaded (d3d9.dll and dxgi.dll). Two ReShade/ENB copies at once are known to crash the game." NL);
         tryit(r);
-        tip(r, "Keep only one wrapper. To test, move d3d9.dll / dxgi.dll out of the game folder.");
+        tip(r, "Update it, or test without it (move it out of the game folder).");
+        if (wrapD3d && wrapDxgi) tip(r, "Keep only one: SLAM.ini [Graphics] Wrappers=Auto (or One).");
         goto extras;
     }
 
@@ -483,10 +485,9 @@ static void cause_guess(const CauseFacts *fx, const CauseExtra *cx, CauseResult 
     /* 7. game code that a mod changed at that exact spot */
     if (nearEip[0]) {
         c_nice_list(t, nearEip, sizeof(t));
-        head(r, 2, "The crash is at a spot in the game's code that ", t, " changed.");
+        head(r, 1, t, " changed the game's code right where it crashed - possibly involved (not proven).", 0);
         tryit(r);
-        tip(r, "Update that mod (two names = they may clash: try each alone).");
-        tip(r, "Send this report to its author.");
+        tip(r, "Test without that mod (two names: try each alone). If the crash stops, update it / send this report to its author.");
         blame(r, nearEip);
         goto extras;
     }
@@ -503,9 +504,9 @@ static void cause_guess(const CauseFacts *fx, const CauseExtra *cx, CauseResult 
     /* 9. a game file could not be opened, then the game used the empty result */
     if (failed[0] && nullPtr && c_ieq(mod, "nba2k14.exe")) {
         c_nice_list(t, failed, sizeof(t));
-        head(r, 2, "A game file is missing or could not be opened: ", t, ".");
-        say(r, "The game then used the empty result and crashed." NL);
-        tryit(r); tip(r, "Put that file back (from the original game), check its name and that no program has it open.");
+        head(r, 1, "The game used data that wasn't there. Files it could not open this session: ", t, " - one of them may be why (not proven).");
+        say(r, "The game also tries files that are allowed to be missing, so this list alone does not prove anything." NL);
+        tryit(r); tip(r, "If one of these is a file you removed or renamed, put it back. Otherwise undo the newest mod for what you were doing.");
         goto extras;
     }
 
@@ -513,6 +514,7 @@ static void cause_guess(const CauseFacts *fx, const CauseExtra *cx, CauseResult 
     if (!inModule) {
         head(r, 1, "The game jumped to code that doesn't exist.", 0, 0);
         say(r, "A broken function pointer, or code from a mod/overlay that was unloaded." NL);
+        if (wrapper) say(r, "A graphics wrapper (d3d9.dll / dxgi.dll) is in the game folder - it is one of the things to test without." NL);
         if (stackMods[0]) { c_nice_list(t, stackMods, sizeof(t)); say(r, t); say(r, " ran just before - check it first." NL); blame(r, stackMods); }
         tryit(r);
         tip(r, "Close overlays and recorders (Discord, Steam, RivaTuner, OBS, Overwolf, Bandicam).");
@@ -551,8 +553,8 @@ static void cause_guess(const CauseFacts *fx, const CauseExtra *cx, CauseResult 
     if (stackMods[0] || nearStack[0]) {
         const char *who = stackMods[0] ? stackMods : nearStack;
         c_nice_list(t, who, sizeof(t));
-        head(r, 1, t, " was involved in the crash.", 0);
-        say(r, stackMods[0] ? "It had called into the game just before." NL : "It hooks a game function that was running." NL);
+        head(r, 1, t, stackMods[0] ? " was running when the game crashed - it may be involved (not proven)." : " hooks a game function that was running - it may be involved (not proven).", 0);
+        say(r, stackMods[0] ? "Its code is on the crashing thread's call stack." NL : "No mod code was on the call stack itself." NL);
         {   char first[64]; int k = 0;
             while (who[k] && who[k] != ',' && k < 63) { first[k] = who[k]; k++; }
             first[k] = 0;
@@ -579,8 +581,8 @@ static void cause_guess(const CauseFacts *fx, const CauseExtra *cx, CauseResult 
             goto extras;
         }
         if (cx->nf) {
-            head(r, 1, "The game crashed in its own code - most likely a changed game file.", 0, 0);
-            say(r, "No mod was running. Changed files loaded this session:" NL);
+            head(r, 1, "The game crashed in its own code; no mod was running. A changed game file is a possible cause.", 0, 0);
+            say(r, "Changed files loaded this session:" NL);
             cx_file_lines(r, cx, 4); filesShown = 1;
             tryit(r);
             tip(r, "Put back the original of the first file, do the same thing again; then the next file.");
@@ -588,7 +590,7 @@ static void cause_guess(const CauseFacts *fx, const CauseExtra *cx, CauseResult 
         }
         if (nullPtr) {
             head(r, 1, "The game used data that wasn't there (null pointer).", 0, 0);
-            say(r, "Usually a modded file the game can't use: roster, body/face/hair, jersey, arena, crowd." NL);
+            say(r, "Often a modded file the game can't use (roster, body/face/hair, jersey, arena, crowd) - not proven here." NL);
             tryit(r);
             tip(r, "Undo the newest file mod for what you were doing (team, arena, player).");
             tip(r, "Try the default roster.");
@@ -611,9 +613,10 @@ static void cause_guess(const CauseFacts *fx, const CauseExtra *cx, CauseResult 
 
 extras:
     if (cx->nf && !filesShown) { say(r, NL "Changed game files loaded this session:" NL); cx_file_lines(r, cx, 3); }
-    if (failed[0] && !c_istarts(r->headline, "A game file is missing")) { c_nice_list(t, failed, sizeof(t)); say(r, NL "Could not be opened: "); say(r, t); say(r, "." NL); }
+    if (failed[0] && !c_istarts(r->headline, "The game used data that wasn't there. Files")) { c_nice_list(t, failed, sizeof(t)); say(r, NL "Could not be opened: "); say(r, t); say(r, "." NL); }
     if (meterMixed && !c_istarts(r->headline, "The shot meter")) say(r, NL "Also: old/duplicate shot meter files are installed - keep only the ShotMeter SLAM zip." NL);
-    if (wrapD3d && wrapDxgi && !c_istarts(r->headline, "The crash is in the graphics wrapper")) say(r, NL "Also: two graphics wrappers (d3d9.dll + dxgi.dll) - keep one." NL);
+    if (wrapD3d && wrapDxgi && !c_istarts(r->headline, "The crash happened inside the graphics wrapper"))
+        say(r, NL "Also: two graphics wrappers were loaded (d3d9.dll + dxgi.dll). If crashes keep happening, test with only one." NL);
     if (dinp && !meterMixed) say(r, NL "Also: dinput8.dll in the game folder is not SLAM's - use SLAM's dinput8.dll." NL);
     {   /* our mods with crash fixes in newer versions */
         char old[200]; old[0] = 0;
@@ -630,8 +633,9 @@ extras:
         }
         if (r->sure == 0 && who >= 0 && sameMod) {      /* nothing else to go on: the mod that complained */
             char h[200]; h[0] = 0;
-            c_cat(h, cx->l[who].mod, sizeof(h)); c_cat(h, " reported a problem in its log just before the crash.", sizeof(h));
-            r->sure = 1; r->headline[0] = 0; c_cat(r->headline, h, sizeof(r->headline));
+            c_cat(h, "No clear cause. ", sizeof(h)); c_cat(h, cx->l[who].mod, sizeof(h));
+            c_cat(h, " wrote warning lines in its log shortly before (below) - may or may not be related.", sizeof(h));
+            r->headline[0] = 0; c_cat(r->headline, h, sizeof(r->headline));
             blame(r, cx->l[who].mod);
         }
         say(r, NL "Problems in the mods' logs just before:" NL);

@@ -1,4 +1,4 @@
-# SLAM SDK 1.0 — making mods for NBA 2K14 with SLAM
+# SLAM SDK 2 (SLAM 1.2.0) — making mods for NBA 2K14 with SLAM
 
 A SLAM mod is a normal `.asi` (a 32-bit Windows DLL) that includes one header, `slam.h`, and
 exports two functions. Everything else is ordinary C or C++.
@@ -17,6 +17,10 @@ Contents:
 [Versions](#versions-why-slam-rarely-updates) · [Building](#building) ·
 [Porting an existing mod](#porting-an-existing-mod-bodyhook-crowdtune-nosebleedcam-sigext) ·
 [Release checklist](#release-checklist)
+
+New in SDK 2 (SLAM 1.2.0): [Graphics service](#graphics-service-hud-scorebug-menus) ·
+[File service](#file-service) · [Telling players what is wrong](#telling-players-what-is-wrong) ·
+[Porting a raw .asi mod](#porting-a-raw-asi-mod-presentation-interface-mods)
 
 ---
 
@@ -97,15 +101,24 @@ own `self`. Calling convention: `SLAM_CALL` (`__cdecl`).
 | `hook_import(m, dll, fn, detour, &original)` | hook a function **the game** calls through its import table (e.g. `"KERNEL32.dll"`, `"CreateFileA"`): only nba2k14.exe's own calls go through it. Chained like `hook`. Use this instead of writing into the import table |
 | `unhook_import(m, dll, fn, detour)` | remove it |
 | `crash_note(m, text)` | one line (≤ 95 chars) shown in the crash report if the game crashes: what your mod is doing right now. `NULL` clears it |
+| **API 2 (SLAM 1.2.0)** | check with `SLAM_HAS(api, name)` if your mod also runs on older SLAMs |
+| `gfx_on(m, cb, user)` / `gfx_off` | draw on the game's screen: see [Graphics service](#graphics-service-hud-scorebug-menus) |
+| `gfx_device()` | the game's `IDirect3DDevice9 *` (0 = not made yet). Only use it inside a gfx callback |
+| `file_on(m, cb, user)` / `file_off` | see / redirect the files the game opens: see [File service](#file-service) |
+| `game_mode()` | the number at `01E85CD4` (game mode / practice type; changes per screen). `0xFFFFFFFF` = unknown exe build or not ready |
+| `team(away)` | the current game's team record (0 = home, 1 = away), checked to be readable; 0 in menus. Record: +0x00 15 player pointers (first 5 = starters), +0x50 name pointer |
+| `key_down(vk)` | 1 = key held **and** the game window is in front (typing in Discord doesn't trigger your hotkey) |
+| `d3d_on(m, cb, user)` | told when the game makes Direct3D (`SLAM_D3D_CREATED`, object = `IDirect3D9 *`) and its device (`SLAM_D3D_DEVICE`, inside `CreateDevice`, before the game uses it). Hook device functions there - **never call `Direct3DCreate9` or make a test device in `SlamModStart`**: it loads the graphics driver at start-up and adds 1-3 s of boot time per mod |
+| `notice(m, level, text)` | your own line in SLAM's start-up list (+ `SLAM.log`): `SLAM_NOTE_INFO` / `_WARN` / `_BAD`. After the list is gone: log only |
 
 Results of `hook`/`unhook`/`patch`/`unpatch`: `SLAM_OK` (0), `SLAM_ERR_ARGS`,
 `SLAM_ERR_CONFLICT` (another mod got there first, see `SLAM.log`), `SLAM_ERR_MEMORY`
 (address not mapped/writable), `SLAM_ERR_NOT_FOUND`, `SLAM_ERR_HOOK` (that address can't be hooked).
 
 SLAM shows its mod list for a few seconds at start (hooks on d3d9's `Direct3DCreate9`,
-`CreateDevice`, `Present`) and then removes those hooks. A mod that needs the D3D9 device hooks it
-itself with `api->hook` (functions) or writes device vtable entries directly (that memory is
-d3d9.dll's, not the game's).
+`CreateDevice`, `Present`) and then removes those hooks - unless a mod uses the graphics service, then
+they stay. **To draw, use `gfx_on`** (below) instead of hooking the device yourself: it works with every
+wrapper and with the other HUD mods.
 
 **What `patch` is for:** bytes inside `nba2k14.exe` (code, tables, vtables, import slots). Memory the
 game allocates at run time (players, models, the crowd graph...) and your own buffers you write
@@ -176,6 +189,80 @@ Help them (and you):
 - use `api->hook` / `api->patch`, never raw writes, so the report knows the code is yours;
 - don't install your own unhandled-exception filter. SLAM's handles all crashes; yours would be
   chained behind it at best.
+
+## Graphics service (HUD, scorebug, menus)
+
+```c
+static void SLAM_CALL gfx(void *device, int event, void *user)
+{
+    IDirect3DDevice9 *dev = (IDirect3DDevice9 *)device;
+    switch (event) {
+    case SLAM_GFX_DEVICE:       /* new device: make textures (D3DPOOL_MANAGED), fonts */ break;
+    case SLAM_GFX_RESET_BEFORE: /* release what you made in D3DPOOL_DEFAULT */ break;
+    case SLAM_GFX_RESET_AFTER:  /* make it again */ break;
+    case SLAM_GFX_DRAW:         /* set the states you need, draw */ break;
+    }
+}
+/* in SlamModStart (or on_game_ready): */
+api->gfx_on(me, gfx, 0);
+```
+
+- `SLAM_GFX_DRAW` comes once per frame, right before the frame is shown, on the game's render thread.
+  SLAM has already called `BeginScene`, the back buffer is the render target, and ReShade / ENB / SweetFX
+  have already applied their effects (your HUD is not blurred or sharpened by them).
+- **Set every state you rely on** (shaders, FVF, textures, blend, Z...). After all mods have drawn, SLAM
+  restores *every* state (one state block) and the game's render target: you can't break the game's
+  rendering, and the next mod doesn't inherit your states.
+- `SLAM_GFX_DEVICE` comes on the render thread before your first `DRAW` of each device (also when you
+  register late). Do creation work there, not in `SlamModStart`.
+- Several mods: called in the order they registered; SLAM's own start-up list is drawn last, on top.
+- How it is done: SLAM hooks the functions in **Windows' `d3d9.dll`** (under any wrapper), not the
+  device vtable. Mods that write the vtable themselves keep working on top of it.
+- Cost: nothing if no mod registers. With mods: one state-block capture/apply per frame.
+- A full example: `examples\HudTemplate\MyHud.c` (box in the corner while a game is on, F9 toggles).
+
+## File service
+
+```c
+static int SLAM_CALL on_file(const char *path, char *newPath, unsigned cap, void *user)
+{
+    /* path = what the game asks for, e.g. "...\\scorebug.iff" */
+    if (ends_with(path, "\\newscorebug.iff")) { copy(newPath, my_dir_file, cap); return 1; }  /* open mine instead */
+    return 0;                                                                                  /* leave it */
+}
+api->file_on(me, on_file, 0);
+```
+
+Only the **game's** `CreateFileA/W` calls come here. The mod registered last is asked first; the first
+one that returns 1 wins. Keep it fast (it runs for every file the game opens) and don't hold locks in it.
+The crash report's file trail records the file that is really opened. This replaces writing your own
+`CreateFileA` import hook (which `hook_import` also still does fine).
+
+## Telling players what is wrong
+
+Players don't read logs. SLAM 1.2.0 shows problems as plain lines in its start-up list (details in
+`SLAM.log`, `NOTICE`). Three ways to use it:
+
+1. **Declare what you need and what clashes** - SLAM checks it at start:
+   ```c
+   SLAM_MOD_EX("ScoreHUD", "1.0.0", "you",
+               "BodyHook>=2.2",                  /* needs: mod names, .asi or .dll names, >=version */
+               "OldScoreboard.asi, OtherHUD>=2.0")  /* conflicts; "OtherHUD>=2.0" = only OtherHUD older than 2.0 clashes */
+   ```
+   Old SLAMs ignore the two extra fields.
+2. **`api->notice(me, SLAM_NOTE_WARN, "logo.png missing - logos off")`** for problems only your mod can see.
+   Call it in `SlamModStart` or `on_game_ready` so it is in the list.
+3. **`SLAM\compat_user.txt`** (players / you) and **`SLAM\compat.txt`** (comes with SLAM) for mods that can't
+   declare anything (plain .asi):
+   ```
+   conflict: OldScoreboard.asi, ScoreHUD | both draw the score bug - use one
+   needs: ScoreHUD, BodyHook>=2.2
+   old: ScoreHUD < 1.0.2 | crash in Association fixed in 1.0.2
+   file: scripts\OldScoreboard.asi | left over - remove it
+   ```
+
+SLAM also reports by itself: the same mod twice, a file in two folders, a `SLAM.ini` problem, and
+**something outside SLAM writing over a mod's hook or patch** (named by module when the new code lives in one).
 
 ## Versions: why SLAM rarely updates
 
@@ -267,6 +354,38 @@ How the four mods were ported (their SLAM editions):
 - **NosebleedCam 1.1:** its two camera tables via `api->patch` (re-applied the same way if the game
   resets them).
 
+## Porting a raw .asi mod (presentation / interface mods)
+
+Many new 2K14 mods are plain `.asi` files that do everything themselves: wait for the exe in a thread,
+write `E9` jumps (`VirtualProtect` + `memcpy`), rewrite import slots (`iatHook`), write the device's
+vtable (`Present` / `Reset`) and scan memory with `VirtualQuery`. They **keep working** under SLAM 1.2.0
+(nothing to change; SLAM no longer undoes a changed import slot, and never removes its own hook from under
+yours). But every one of those raw writes is invisible to the other mods: two raw mods on the same
+function or slot silently break each other. Moving to SLAM is mostly deleting code:
+
+| Raw .asi does | SLAM mod does |
+|---|---|
+| `SlamModStart(void)` without the API, or `DllMain` start-up thread | `SlamModStart(const SLAM_API *api, SlamMod *self)`; DllMain only `SlamSdk_OnAttach` |
+| wait loop until the exe is unpacked | `api->on_game_ready(me, cb, 0)` |
+| `VirtualProtect` + `E9` jump / hot-patch | `api->hook(me, target, detour, &orig)` - chained with other mods |
+| `VirtualProtect` + write bytes in nba2k14.exe | `api->patch(me, addr, bytes, len)` - clashes are reported, not silent |
+| write the exe's import table (`iatHook`) | `api->hook_import(me, "KERNEL32.dll", "CreateFileA", detour, &orig)` |
+| `CreateFileA` hook to swap .iff files | `api->file_on(me, cb, 0)` |
+| `Direct3DCreate9` / a 64x64 test device in start-up code just to find addresses | `api->d3d_on(me, cb, 0)`: hook in `SLAM_D3D_DEVICE` (game's device, before it is used) - boot is seconds faster |
+| write `vtable[17]` (Present) / `vtable[16]` (Reset), make your own device hooks | `api->gfx_on(me, cb, 0)`; draw in `SLAM_GFX_DRAW`, free/remake in `RESET_BEFORE/AFTER` |
+| save/restore render states by hand | not needed: SLAM restores all of them |
+| `GetAsyncKeyState` for hotkeys | `api->key_down(vk)` (only when the game is in front) |
+| read `[015A6764]` / `[015A6768]` + checks | `api->team(0)` / `api->team(1)` |
+| `VirtualQuery` memory scans before reading | `api->read(addr, out, len)` (1 = readable and copied) |
+| own log file next to the exe | `api->log(me, ...)` -> `SLAM\<Mod>\<Mod>.log` |
+| "it doesn't work with mod X" in the README | `SLAM_MOD_EX(..., needs, conflicts)` - players see it at start |
+
+Steps: copy `examples\HudTemplate`, move your drawing into the `SLAM_GFX_DRAW` branch and your texture
+creation into `SLAM_GFX_DEVICE`, replace each raw write with the call in the table, delete the rest.
+Check every result: on `SLAM_ERR_CONFLICT` turn that feature off and `api->notice` the player.
+If you want to keep one binary for players without SLAM, keep your raw code as the fallback and use it only
+when `SlamModStart` was never called.
+
 ## Release checklist
 
 - [ ] 32-bit `.asi`, exports `SlamModInfo` and `SlamModStart` (`dumpbin /exports MyMod.asi`)
@@ -275,7 +394,8 @@ How the four mods were ported (their SLAM editions):
 - [ ] game hooks in `on_game_ready` (or after your own "code is unpacked" check); every `hook`/`patch` result checked
 - [ ] tested: with SLAM (mod listed in `SLAM.log`, no `CONFLICT`), without SLAM (one "not installed"
       window, game starts)
-- [ ] README says "needs SLAM 1.0 or newer" and where the files go
+- [ ] README says "needs SLAM 1.0 or newer" (1.2.0 if you use API 2) and where the files go
+- [ ] what your mod needs / clashes with is in `SLAM_MOD_EX` (players then see it at start)
 
 ---
 

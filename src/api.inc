@@ -120,6 +120,59 @@ static int SLAM_CALL api_unhook_import(SlamMod *m, const char *dll, const char *
     return r;
 }
 
+/* ---- API 2 (SLAM 1.2.0) ------------------------------------------------------------------------ */
+static int SLAM_CALL api_gfx_on(SlamMod *m, SlamGfxCb cb, void *user)
+{ if (!mod_ok(m) || !cb) return SLAM_ERR_ARGS; return gfx_register(m, cb, user); }
+static int SLAM_CALL api_gfx_off(SlamMod *m, SlamGfxCb cb, void *user)
+{ if (!mod_ok(m) || !cb) return SLAM_ERR_ARGS; return gfx_unregister(m, cb, user); }
+static void *SLAM_CALL api_gfx_device(void) { return (void *)g_gfxDev; }
+static int SLAM_CALL api_d3d_on(SlamMod *m, SlamGfxCb cb, void *user)
+{ if (!mod_ok(m) || !cb) return SLAM_ERR_ARGS; return d3d_register(m, cb, user); }
+static int SLAM_CALL api_file_on(SlamMod *m, SlamFileCb cb, void *user)
+{ if (!mod_ok(m) || !cb) return SLAM_ERR_ARGS; return fs_register(m, cb, user); }
+static int SLAM_CALL api_file_off(SlamMod *m, SlamFileCb cb, void *user)
+{ if (!mod_ok(m) || !cb) return SLAM_ERR_ARGS; return fs_unregister(m, cb, user); }
+
+#define G_GAME_MODE  0x01E85CD4u          /* build 52202C7F */
+#define G_TEAM_HOME  0x015A6764u          /* team record pointers of the current game (home, away) */
+static unsigned SLAM_CALL api_game_mode(void)
+{
+    u32 v;
+    if (g_exeTs != SLAM_KNOWN_EXE_TS || !g_ready || !mem_readable((void *)G_GAME_MODE, 4)) return 0xFFFFFFFFu;
+    v = *(volatile u32 *)G_GAME_MODE;
+    return v;
+}
+static void *SLAM_CALL api_team(int away)
+{
+    u32 rec, p0;
+    if (g_exeTs != SLAM_KNOWN_EXE_TS || !g_ready || (away != 0 && away != 1)) return 0;
+    if (!mem_readable((void *)(G_TEAM_HOME + 4u * (u32)away), 4)) return 0;
+    rec = *(volatile u32 *)(G_TEAM_HOME + 4u * (u32)away);
+    /* looks like a team record? readable, and its first player pointer (+0x00) and name pointer (+0x50) readable */
+    if (rec < 0x10000 || !mem_readable((void *)rec, 0x90)) return 0;
+    p0 = *(volatile u32 *)rec;
+    if (p0 < 0x10000 || !mem_readable((void *)p0, 0x40)) return 0;
+    if (!mem_readable((void *)*(volatile u32 *)(rec + 0x50), 2)) return 0;
+    return (void *)rec;
+}
+static int SLAM_CALL api_key_down(int vk)
+{
+    DWORD pid = 0; HWND w;
+    if (vk <= 0 || vk > 255 || !(GetAsyncKeyState(vk) & 0x8000)) return 0;
+    w = GetForegroundWindow();
+    if (!w) return 0;
+    GetWindowThreadProcessId(w, &pid);
+    return pid == GetCurrentProcessId();
+}
+static void SLAM_CALL api_notice(SlamMod *m, int level, const char *text)
+{
+    char t[160];
+    if (!mod_ok(m) || !text || !mem_readable(text, 1)) return;
+    if (m == &g_core) s_cpy(t, text, sizeof t);
+    else { s_cpy(t, m->name, sizeof t); s_cat(t, ": ", sizeof t); s_cat(t, text, sizeof t); }
+    compat_add(level <= SLAM_NOTE_INFO ? CP_INFO : level == SLAM_NOTE_WARN ? CP_WARN : CP_BAD, t, "(from the mod itself)");
+}
+
 static const SLAM_API g_api = {
     sizeof(SLAM_API), SLAM_API_VERSION, SLAM_VERSION,
     api_game_dir, api_mod_dir, api_mod_ini,
@@ -129,4 +182,15 @@ static const SLAM_API g_api = {
     api_find_mod, api_game_base, api_exe_timestamp, api_game_is_ready,
     api_crash_note,
     api_hook_import, api_unhook_import,
+    /* API 2 */
+    api_gfx_on, api_gfx_off, api_gfx_device,
+    api_file_on, api_file_off,
+    api_game_mode, api_team, api_key_down,
+    api_notice,
+    api_d3d_on,
 };
+/* the order above must match slam.h: checked at compile time */
+#include <stddef.h>
+typedef char api_check_v1[(offsetof(SLAM_API, unhook_import) == 76 && offsetof(SLAM_API, gfx_on) == 80) ? 1 : -1];   /* API 1 = 80 bytes */
+typedef char api_check_v2[(offsetof(SLAM_API, notice) == 112 && offsetof(SLAM_API, d3d_on) == 116 && sizeof(SLAM_API) == 120) ? 1 : -1];
+typedef char mi_check[(sizeof(SLAM_ModInfo) == 28 && offsetof(SLAM_ModInfo, needs) == 20) ? 1 : -1];

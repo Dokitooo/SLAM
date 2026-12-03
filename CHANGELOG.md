@@ -1,5 +1,50 @@
 # SLAM changelog
 
+## 1.2.0
+For players:
+- **SweetFX + ReShade/ENB pairs.** New `[Graphics] Wrappers=Auto` (default): `dxgi.dll` is only kept out when both
+  files are ReShade/ENB (two ReShades crash the game). SweetFX, FXAA or anything else as `dxgi.dll` loads again, as
+  without SLAM - no need to set `OneWrapper=0` any more. `Wrappers=Both` / `Wrappers=One` for the other choices; an
+  old `OneWrapper=0` still means Both and is respected.
+- **"Why does my setting go back?"** SLAM never rewrites a value (it only adds missing settings). `SLAM.log` now
+  starts with which `SLAM.ini` was read and what was in it, and SLAM warns when: another `SLAM.ini` lies around (game
+  folder, `scripts\`...), Windows keeps a hidden VirtualStore copy (game in Program Files - the usual cause), a
+  section or setting is written twice, or the file is saved as Unicode.
+- **Problems in plain words at start.** The mod list now also shows one line per problem SLAM can see: a mod missing
+  what it needs, two mods that don't work together, the same mod twice, a mod file in two folders, leftovers from old
+  installs, mods outside SLAM writing over SLAM mods' changes. Details in `SLAM.log` (`NOTICE`). The list stays 10 s
+  when there is a problem and also shows with `Show=0` (`[Overlay] ShowProblems=0` = never). Checked once at start:
+  no cost while playing.
+- **`SLAM\compat.txt`**: a list of known problems anyone can extend (format in the file and in `README.md`).
+- **Start-up time in plain numbers.** `SLAM.log` says how long each mod's own start took ("its start took 1850 ms",
+  from 250 ms) and splits the total into the mods' start code vs SLAM + Windows loading the files, naming the slowest
+  mod. SLAM's own wrapper check reads a `d3d9.dll`/`dxgi.dll` once in one pass (1.1.4: up to 12 passes over a
+  5-60 MB ReShade/ENB file at every start).
+- **Only real problems on screen.** Another program hooking the same function as a mod (Nahimic audio, Steam/Discord
+  overlays, recorders...) and game data that changes after a mod wrote it are normal - they are noted in `SLAM.log`
+  only, never shown as a problem.
+- **Crash window: no guessing presented as fact.** "X was involved", "a spot X changed", "a game file is missing",
+  "the graphics wrapper crashed" are only said with certainty when the crash really is in that code; otherwise the text
+  says "may be involved (not proven)" and what to test. The wrapper headline only when the crash is inside the
+  wrapper's own code; failed file opens alone no longer count as the cause.
+- **Mods outside SLAM are no longer undone.** 1.1.4 put back an import slot another (non-SLAM) mod had changed, which
+  silently switched that mod's hook off; it also could take its own hook out from under a hook another tool (Steam /
+  Discord overlay, recorders) had put on top. 1.2.0 leaves them in place, names the module in `SLAM.log`, and never
+  re-hooks over someone else's hook.
+
+For mod makers (SDK 2, `SLAM_API_VERSION 2`; every API 1 mod and every plain .asi works as before):
+- **Graphics service** `api->gfx_on`: device made / draw every frame (back buffer, after ReShade/ENB/SweetFX, all
+  render states saved and restored) / before and after Reset. SLAM hooks Windows' d3d9 code, not the vtable, so mods
+  that hook the device themselves still chain. Only installed while a mod uses it.
+- **File service** `api->file_on`: see and redirect the files the game opens (chained, newest first).
+- **Helpers**: `game_mode`, `team(0/1)` (validated home/away team record), `key_down` (only when the game window is in
+  front), `notice` (your own line in the start-up list), `gfx_device`.
+- **`api->d3d_on`**: told when the game makes Direct3D and its device (inside its own call, before it uses the device).
+  Mods no longer need to start Direct3D / make a test device at start-up just to find addresses - that loaded the
+  graphics driver early and cost 1-3 s of boot per mod.
+- `SLAM_MOD_EX(name, version, author, needs, conflicts)`: SLAM tells players what is missing or clashes.
+- New example `HudTemplate` (presentation / HUD mod) and a porting guide for raw .asi mods in `SDK.md`.
+
 ## 1.1.4
 - **SweetFX, FXAA and any graphics wrapper as `dxgi.dll`.** SweetFX packs (the 2012 SMAA/FXAA injector) ship a
   `dxgi.dll` next to their `d3d9.dll`, and players copy both. NBA 2K14 is Direct3D 9 and never uses `dxgi.dll` -

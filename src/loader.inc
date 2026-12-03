@@ -38,7 +38,15 @@ static void scan_folder(const char *sub, int depth)
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            if (already_found(fd.cFileName)) { slog("mods: skipped %s%s (a file with that name is already loaded)", sub, fd.cFileName); continue; }
+            if (already_found(fd.cFileName)) {
+                char t[160], d[400];
+                slog("mods: skipped %s%s (a file with that name is already loaded)", sub, fd.cFileName);
+                s_fmt(t, sizeof t, "%s is in two folders - one copy skipped", fd.cFileName);
+                s_fmt(d, sizeof d, "%s%s was not loaded because a file with the same name was found first (see the 'mods: loaded' lines). "
+                                   "Delete the copy you don't want so you know which version runs.", sub, fd.cFileName);
+                compat_add(CP_WARN, t, d);
+                continue;
+            }
             if (s_inlist(g_cfgDisabled, fd.cFileName)) { slog("mods: skipped %s%s (Disabled in SLAM.ini)", sub, fd.cFileName); continue; }
             if (g_foundN < 256) { s_cpy(g_found[g_foundN], sub, MAX_PATH); s_cat(g_found[g_foundN], fd.cFileName, MAX_PATH); g_foundN++; }
         } while (FindNextFileA(h, &fd));
@@ -145,6 +153,11 @@ static SlamMod *mod_register_locked(HMODULE h, const char *rel)
         s_cpy(m->version, mi->version ? mi->version : "?", sizeof(m->version));
         s_cpy(m->author, mi->size >= 16 && mi->author ? mi->author : "", sizeof(m->author));
         m->apiNeed = mi->size >= 20 ? mi->apiVersion : 1;
+        /* 1.2.0 (SDK 2): optional needs / conflicts; read only if the mod's struct has them and they can be read */
+        if (mi->size >= 28) {
+            if (mi->needs && mem_readable(mi->needs, 1)) s_cpy(m->needs, mi->needs, sizeof(m->needs));
+            if (mi->conflicts && mem_readable(mi->conflicts, 1)) s_cpy(m->conflicts, mi->conflicts, sizeof(m->conflicts));
+        }
     } else {
         int n;
         s_cpy(m->name, s_base(full), sizeof(m->name));
@@ -208,9 +221,16 @@ static void mod_start(SlamMod *m)
         return;
     }
     m->started = 1;
-    r = ((ModStart_t)m->start)(&g_api, m);
-    if (r != 0) { m->failed = 1; s_fmt(m->status, sizeof(m->status), "did not start (code %d)", r); }
-    slog("mods: started %s %s%s%s", m->name, m->version, r ? "  - FAILED, code " : "", r ? m->status : "");
+    {
+        DWORD t0 = GetTickCount(), ms;
+        r = ((ModStart_t)m->start)(&g_api, m);
+        ms = GetTickCount() - t0;
+        if (r != 0) { m->failed = 1; s_fmt(m->status, sizeof(m->status), "did not start (code %d)", r); }
+        /* 1.2.0: how long the mod's own start took (game start waits for it) */
+        if (ms >= 250) slog("mods: started %s %s (its start took %u ms)%s%s", m->name, m->version, ms, r ? "  - FAILED, code " : "", r ? m->status : "");
+        else slog("mods: started %s %s%s%s", m->name, m->version, r ? "  - FAILED, code " : "", r ? m->status : "");
+        m->startMs = ms;
+    }
 }
 
 /* a SLAM mod that another ASI loader loaded: the SDK stub in the mod asks for it */
@@ -262,10 +282,12 @@ static int first_folder_loader(void)
 }
 
 static volatile LONG g_loadedAll;
+static DWORD g_loadT0;
 static void load_all(void)
 {
     char full[MAX_PATH]; int i, plain = 0, slam = 0;
     if (InterlockedExchange(&g_loadedAll, 1)) return;
+    g_loadT0 = GetTickCount();
     graphics_guard();         /* 1.1.1: two graphics wrappers -> keep d3d9.dll, before Direct3D starts */
     folder_check();           /* 1.0.1: game in Program Files - before any mod writes a file */
     ready_install();          /* game-ready detection, before any mod can register for it */
@@ -301,6 +323,12 @@ static void load_all(void)
     for (i = 0; i < g_modN; i++) mod_start(&g_mods[i]);
     for (i = 0; i < g_modN; i++) { if (g_mods[i].isSlam) slam++; else plain++; }
     slog("mods: %d SLAM mod(s), %d plain .asi mod(s), %d failed", slam, plain, g_failedN);
+    {   /* 1.2.0: where start-up time went - SLAM itself vs the mods' own start code */
+        DWORD all = GetTickCount() - g_loadT0, mods = 0; int k, slow = -1;
+        for (k = 0; k < g_modN; k++) { mods += g_mods[k].startMs; if (g_mods[k].startMs >= 250 && (slow < 0 || g_mods[k].startMs > g_mods[slow].startMs)) slow = k; }
+        slog("start-up: loading + starting mods took %u ms - the mods' own start code %u ms, SLAM + Windows loading the files %u ms%s%s%s",
+             all, mods, all > mods ? all - mods : 0, slow >= 0 ? " (slowest: " : "", slow >= 0 ? g_mods[slow].name : "", slow >= 0 ? ")" : "");
+    }
     InterlockedExchange(&g_loadDone, 1);
 }
 

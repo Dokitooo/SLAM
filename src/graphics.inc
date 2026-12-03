@@ -10,52 +10,67 @@
  * Direct3D starts. Windows then gives that one to everybody who asks for "dxgi.dll", so the game folder's
  * dxgi.dll is never loaded. Nothing is deleted or renamed; d3d9.dll (the wrapper made for this game) is kept.
  * Anything else (an ASI loader named d3d9.dll, DXVK, only one wrapper) is left exactly as it is.
- *   SLAM.ini  [Graphics] OneWrapper=1  (0 = off: both load, as before)
+ *   SLAM.ini  [Graphics] Wrappers=Auto|One|Both (1.2.0; old OneWrapper=0 = Both)
  */
 
-/* the file contains text t (case-insensitive)? reads the file once, up to 64 MB */
-static int gx_file_has(const char *path, const char *const *t, char *which, int whichLen)
+/* 1.2.0: [Graphics] Wrappers = Auto | One | Both
+ *   Auto (default) - only a ReShade/ENB d3d9.dll + ReShade/ENB dxgi.dll pair (two ReShades = the crash seen in
+ *                    reports) is kept apart; SweetFX / FXAA / anything else as dxgi.dll is used as the player wants
+ *   One            - the 1.1.4 rule: any graphics tool as dxgi.dll is kept out
+ *   Both           - nothing is kept out
+ * An old OneWrapper=0 still means Both (players were told to set it); OneWrapper=1 means Auto. */
+enum { GX_AUTO, GX_ONE, GX_BOTH };
+static int g_cfgWrappers = GX_AUTO;
+static char g_cfgWrappersWhy[80];
+static void graphics_config(const char *ini)
 {
-    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
-    DWORD size, got = 0; u8 *b; int hit = 0, i;
-    if (which && whichLen) which[0] = 0;
-    if (f == INVALID_HANDLE_VALUE) return 0;
-    size = GetFileSize(f, NULL);
-    if (size == INVALID_FILE_SIZE || size < 64 || size > 64u * 1024 * 1024) { CloseHandle(f); return 0; }
-    b = (u8 *)VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!b) { CloseHandle(f); return 0; }
-    if (ReadFile(f, b, size, &got, NULL) && got == size) {
-        for (i = 0; t[i] && !hit; i++) {
-            int L = s_len(t[i]); DWORD k;
-            for (k = 0; k + (DWORD)L <= size; k++)
-                if (s_lc((char)b[k]) == t[i][0] && !memcmp_i((const char *)b + k, t[i], L)) { hit = 1; break; }
-            if (hit && which) s_cpy(which, t[i], whichLen);
-        }
-    }
-    VirtualFree(b, 0, MEM_RELEASE);
-    CloseHandle(f);
-    return hit;
+    char w[16]; int one = GetPrivateProfileIntA("Graphics", "OneWrapper", -1, ini);
+    GetPrivateProfileStringA("Graphics", "Wrappers", "", w, sizeof(w), ini);
+    if (one == 0) { g_cfgWrappers = GX_BOTH; s_cpy(g_cfgWrappersWhy, "OneWrapper=0", sizeof(g_cfgWrappersWhy)); }
+    else if (s_ieq(w, "Both") || s_ieq(w, "0")) { g_cfgWrappers = GX_BOTH; s_cpy(g_cfgWrappersWhy, "Wrappers=Both", sizeof(g_cfgWrappersWhy)); }
+    else if (s_ieq(w, "One") || s_ieq(w, "1")) { g_cfgWrappers = GX_ONE; s_cpy(g_cfgWrappersWhy, "Wrappers=One", sizeof(g_cfgWrappersWhy)); }
+    else { g_cfgWrappers = GX_AUTO; s_cpy(g_cfgWrappersWhy, w[0] && !s_ieq(w, "Auto") ? "Wrappers=? (unknown value, Auto used)" : "Wrappers=Auto", sizeof(g_cfgWrappersWhy)); }
 }
+static const char *gx_mode_name(void) { return g_cfgWrappers == GX_BOTH ? "Both" : g_cfgWrappers == GX_ONE ? "One" : "Auto"; }
+static int gx_is_reshade_enb(const char *k) { return k && (s_ieq(k, "ReShade") || s_ieq(k, "ENB")); }
 
-static int g_cfgOneWrapper = 1;
-static void graphics_config(const char *ini) { g_cfgOneWrapper = GetPrivateProfileIntA("Graphics", "OneWrapper", 1, ini) != 0; }
-
-/* 1.1.4: what a game-folder d3d9.dll / dxgi.dll is, for the log ("" = not a known graphics tool) */
+/* what a game-folder d3d9.dll / dxgi.dll is, for the log ("" = not a known graphics tool, 0 = no file).
+ * 1.2.0: the file is read once and searched in ONE pass for all names (1.1.4 searched it once per name: up to 12 passes
+ * over a 5-60 MB ReShade/ENB dll at every game start). */
 static const char *gx_kind(const char *path)
 {
-    static const char *const kReshade[] = { "reshade", 0 }, *const kEnb[] = { "enbseries", 0 }, *const kDxvk[] = { "dxvk", 0 };
-    static const char *const kSweet[] = { "injector.ini", "sweetfx", "injectfx", "shaderinjector", "injectsmaa", 0 };
-    static const char *const kFxaa[] = { "fxaa", "d3d9sweet", 0 };
+    static const struct { const char *text; int kind; } k[] = {
+        { "dxvk", 0 }, { "reshade", 1 }, { "enbseries", 2 },
+        { "injector.ini", 3 }, { "sweetfx", 3 }, { "injectfx", 3 }, { "shaderinjector", 3 }, { "injectsmaa", 3 },
+        { "fxaa", 4 }, { "d3d9sweet", 4 } };
+    static const char *const names[] = { "DXVK", "ReShade", "ENB", "SweetFX (SMAA/FXAA injector)", "FXAA injector" };
+    HANDLE f; DWORD size, got = 0, p; u8 *b; int found = 0, best = 99, i, n = (int)(sizeof(k) / sizeof(k[0])), len[16];
+    u8 first[256];
     if (!file_exists(path)) return 0;
-    if (gx_file_has(path, kDxvk, 0, 0)) return "DXVK";
-    if (gx_file_has(path, kReshade, 0, 0)) return "ReShade";
-    if (gx_file_has(path, kEnb, 0, 0)) return "ENB";
-    if (gx_file_has(path, kSweet, 0, 0)) return "SweetFX (SMAA/FXAA injector)";
-    if (gx_file_has(path, kFxaa, 0, 0)) return "FXAA injector";
-    return "";
+    f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return "";
+    size = GetFileSize(f, NULL);
+    if (size == INVALID_FILE_SIZE || size < 64 || size > 64u * 1024 * 1024) { CloseHandle(f); return ""; }
+    b = (u8 *)VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!b) { CloseHandle(f); return ""; }
+    memset(first, 0, sizeof first);
+    for (i = 0; i < n; i++) { len[i] = s_len(k[i].text); first[(u8)k[i].text[0]] = 1; }
+    if (ReadFile(f, b, size, &got, NULL) && got == size)
+        for (p = 0; p < size && best > 0; p++) {
+            u8 c = (u8)s_lc((char)b[p]);
+            if (!first[c]) continue;
+            for (i = 0; i < n; i++)
+                if (k[i].kind < best && (u8)k[i].text[0] == c && p + (DWORD)len[i] <= size && !memcmp_i((const char *)b + p, k[i].text, len[i])) {
+                    best = k[i].kind; found = 1;
+                }
+        }
+    VirtualFree(b, 0, MEM_RELEASE);
+    CloseHandle(f);
+    return found ? names[best] : "";
 }
 
-/* 1.1.1: two wrappers -> keep d3d9.dll. 1.1.4: ANY graphics wrapper as dxgi.dll is kept out.
+/* 1.2.0: which dxgi.dll is kept out depends on [Graphics] Wrappers (above); history: 1.1.1 kept the second of two
+ * wrappers out, 1.1.4 ANY graphics wrapper as dxgi.dll (too much: SweetFX setups need theirs).
  * NBA 2K14 is Direct3D 9 and never uses dxgi.dll itself - but Windows' d3d9.dll (Windows 10/11) loads dxgi.dll while
  * Direct3D starts, so a dxgi.dll in the game folder ends up inside Direct3D 9: a second ReShade, or SweetFX's 2012
  * SMAA injector dxgi.dll (it rewrites CreateDXGIFactory for Direct3D 10/11 games - SweetFX packs ship it next to
@@ -65,7 +80,7 @@ static const char *gx_kind(const char *path)
  * DXVK and unknown dxgi.dll files are left alone. [Graphics] OneWrapper=0 = off. */
 static void graphics_guard(void)
 {
-    char d3d9[MAX_PATH], dxgi[MAX_PATH], sys[MAX_PATH], have[MAX_PATH];
+    char d3d9[MAX_PATH], dxgi[MAX_PATH], sys[MAX_PATH], have[MAX_PATH], t[160];
     const char *k9, *kx;
     HMODULE m;
     s_cpy(d3d9, g_gameDir, MAX_PATH); s_cat(d3d9, "d3d9.dll", MAX_PATH);
@@ -76,9 +91,19 @@ static void graphics_guard(void)
     if (!kx) return;
     if (!kx[0]) { slog("graphics: dxgi.dll in the game folder is not a known graphics tool - left alone"); return; }
     if (s_ieq(kx, "DXVK")) { slog("graphics: dxgi.dll in the game folder is DXVK - left alone"); return; }
-    if (!g_cfgOneWrapper) {
-        slog("graphics: dxgi.dll in the game folder is %s - a Direct3D 10/11 tool inside this Direct3D 9 game%s. "
-             "[Graphics] OneWrapper=0: it is used", kx, k9 && k9[0] ? " (next to the d3d9.dll one)" : "");
+    slog("graphics: dxgi.dll in the game folder: %s. [Graphics] mode: %s (%s)", kx, gx_mode_name(), g_cfgWrappersWhy);
+    if (g_cfgWrappers == GX_BOTH) {
+        slog("graphics: both are used (mode Both)%s", gx_is_reshade_enb(k9) && gx_is_reshade_enb(kx) ?
+             " - WARNING two ReShade/ENB copies in one game often crash it. If the game crashes, set [Graphics] Wrappers=Auto" : "");
+        if (gx_is_reshade_enb(k9) && gx_is_reshade_enb(kx)) {
+            s_fmt(t, sizeof(t), "d3d9.dll (%s) + dxgi.dll (%s) both on: may crash", k9, kx);
+            compat_add(CP_WARN, t, "Two ReShade/ENB copies run at once (SLAM.ini [Graphics] Wrappers=Both or OneWrapper=0). If the game crashes, set Wrappers=Auto.");
+        }
+        return;
+    }
+    if (g_cfgWrappers == GX_AUTO && !(gx_is_reshade_enb(k9) && gx_is_reshade_enb(kx))) {
+        slog("graphics: dxgi.dll (%s) is used as it is - mode Auto only keeps a second ReShade/ENB out%s", kx,
+             k9 && k9[0] ? "" : " (no graphics d3d9.dll next to it)");
         return;
     }
     m = GetModuleHandleA("dxgi.dll");
@@ -90,11 +115,15 @@ static void graphics_guard(void)
     }
     GetSystemDirectoryA(sys, MAX_PATH); s_cat(sys, "\\dxgi.dll", MAX_PATH);
     m = LoadLibraryA(sys);
-    if (m) slog("graphics: dxgi.dll in the game folder is %s - NBA 2K14 is Direct3D 9 and never needs it, but Windows' d3d9 "
-                "would load it into Direct3D 9 (crash / no window). It is NOT used: Windows' own dxgi.dll was loaded in its place. "
-                "Nothing was moved or deleted; d3d9.dll%s%s%s works as usual. [Graphics] OneWrapper=0 = use it anyway", kx,
-                k9 && k9[0] ? " (" : "", k9 && k9[0] ? k9 : "", k9 && k9[0] ? ")" : "");
-    else slog("graphics: dxgi.dll in the game folder is %s - Windows' dxgi.dll could not be loaded (%s), it stays. Move dxgi.dll out of the game folder", kx, sys);
+    if (m) {
+        slog("graphics: dxgi.dll in the game folder (%s) is NOT used: Windows' own dxgi.dll was loaded in its place%s. "
+             "Nothing was moved or deleted; d3d9.dll%s%s%s works as usual. To use both: SLAM.ini [Graphics] Wrappers=Both", kx,
+             g_cfgWrappers == GX_AUTO ? " (two ReShade/ENB copies crash the game)" : " (mode One)",
+             k9 && k9[0] ? " (" : "", k9 && k9[0] ? k9 : "", k9 && k9[0] ? ")" : "");
+        s_fmt(t, sizeof(t), "dxgi.dll (%s) kept off - d3d9.dll is used", kx);
+        compat_add(CP_INFO, t, "SLAM loaded Windows' dxgi.dll instead of the game folder's, so only one graphics wrapper runs. "
+                               "Want both anyway? SLAM.ini [Graphics] Wrappers=Both");
+    } else slog("graphics: dxgi.dll in the game folder is %s - Windows' dxgi.dll could not be loaded (%s), it stays. Move dxgi.dll out of the game folder", kx, sys);
 }
 
 /* at game ready: which dxgi.dll is really in use (for the log) */

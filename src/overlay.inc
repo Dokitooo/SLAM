@@ -11,7 +11,13 @@
  * that hook the device's vtable keep working). The text is drawn once with GDI into a texture
  * and put on screen in Present for [Overlay] Seconds (SLAM.ini, default 3). Then SLAM removes all
  * three hooks: after that SLAM has nothing in Direct3D at all.
- * Nothing is drawn if [Overlay] Show=0.
+ * Nothing is drawn if [Overlay] Show=0 (1.2.0: unless SLAM found a problem and [Overlay] ShowProblems=1).
+ *
+ * 1.2.0 - graphics service for mods (api->gfx_on): the same hooks then STAY while a mod uses them, and SLAM calls the
+ * mods' callbacks: device made, every frame (inside Present, on the back buffer, after ReShade/ENB/SweetFX effects, all
+ * render states saved before and put back after), and around Reset. The hooks sit on Windows' own d3d9 code (MinHook),
+ * not on the device's vtable, so mods that rewrite the vtable (raw .asi mods) still chain. No mod uses it = SLAM leaves
+ * Direct3D exactly as 1.1.4 did (out after the list).
  */
 #define COBJMACROS
 #include <d3d9.h>
@@ -22,7 +28,7 @@
 typedef char ov_check_present[(sizeof(void *) * 17 == offsetof(IDirect3DDevice9Vtbl, Present)) ? 1 : -1];
 typedef char ov_check_createdev[(sizeof(void *) * 16 == offsetof(IDirect3D9Vtbl, CreateDevice)) ? 1 : -1];
 
-static int g_ovShow = 1, g_ovMs = 3000;
+static int g_ovShow = 1, g_ovMs = 3000, g_ovProblems = 1;
 static volatile LONG g_ovDone;                  /* list shown (or given up): hooks removed */
 static void *g_ovD3DCreate, *g_ovCreateDev;   /* hooked functions */
 typedef IDirect3D9 *(WINAPI *D3DCreate9_t)(UINT);
@@ -39,11 +45,13 @@ static Present_t o_P[OV_MAXP];
 static SCPresent_t o_SCP;
 static int g_ovNP;
 static volatile LONG g_ovIn, g_ovBuilt;
+static int g_ovTexShown;          /* the list was really drawn at least once */
 
 static void overlay_config(const char *ini)
 {
     g_ovShow = GetPrivateProfileIntA("Overlay", "Show", 1, ini);
     g_ovMs = GetPrivateProfileIntA("Overlay", "Seconds", 3, ini) * 1000;
+    g_ovProblems = GetPrivateProfileIntA("Overlay", "ShowProblems", 1, ini);
     if (g_ovMs < 500) g_ovMs = 500;
     if (g_ovMs > 30000) g_ovMs = 30000;
 }
@@ -86,6 +94,20 @@ static void ov_build_list(void)
         s_fmt(t, sizeof(t), "%d conflict%s - see SLAM\\SLAM.log", g_conflictN, g_conflictN == 1 ? "" : "s");
         ov_line(t, OV_AMBER, 0, 0);
     }
+    /* 1.2.0: compatibility notices, one line each (the full text is in SLAM.log) */
+    for (i = 0; i < g_cpN && g_ovN < OV_LINES - 1; i++) {
+        s_fmt(t, sizeof(t), "%s %s", g_cp[i].level == CP_INFO ? "i" : "!", g_cp[i].text);
+        ov_line(t, g_cp[i].level == CP_BAD ? OV_RED : g_cp[i].level == CP_WARN ? OV_AMBER : OV_GREY, 0, 0);
+    }
+    if (g_cpN && g_ovN < OV_LINES) ov_line("details: SLAM\\SLAM.log (NOTICE lines)", OV_GREY, 0, 0);
+}
+/* something the player should see? (failed mods, refused mods, conflicts, warnings) */
+static int ov_problems(void)
+{
+    int i;
+    if (g_failedN || g_conflictN || compat_count(CP_WARN)) return 1;
+    for (i = 0; i < g_modN; i++) if (g_mods[i].isSlam && (!g_mods[i].started || g_mods[i].failed)) return 1;
+    return 0;
 }
 
 /* ---- text -> texture (GDI, once) --------------------------------------------------------------- */
@@ -175,7 +197,7 @@ static void ov_draw(IDirect3DDevice9 *dev)
             InterlockedExchange(&g_ovDone, 1);
             return;
         }
-        g_ovT0 = GetTickCount();
+        g_ovT0 = GetTickCount(); g_ovTexShown = 1;
     }
     if (FAILED(IDirect3DDevice9_CreateStateBlock(dev, D3DSBT_ALL, &sb))) { IDirect3DSurface9_Release(bb); return; }
     IDirect3DDevice9_GetRenderTarget(dev, 0, &rt);
@@ -240,22 +262,131 @@ static HRESULT WINAPI ov_P3(IDirect3DDevice9 *, const RECT *, const RECT *, HWND
 static HRESULT WINAPI ov_SCP(IDirect3DSwapChain9 *, const RECT *, const RECT *, HWND, const RGNDATA *, DWORD);
 static void *const g_ovPThunk[OV_MAXP] = { (void *)ov_P0, (void *)ov_P1, (void *)ov_P2, (void *)ov_P3 };
 
-/* list shown: take every SLAM hook out of Direct3D again */
-static void ov_finish(void)
+/* ---- 1.2.0 graphics service (api->gfx_on) ------------------------------------------------------- */
+#define GFX_MAX 32
+typedef struct { SlamMod *m; SlamGfxCb cb; void *user; volatile LONG live; LONG gen; } GfxReg;
+static GfxReg g_gfx[GFX_MAX];
+static volatile LONG g_gfxN, g_gfxLive;          /* slots used / live callbacks */
+static IDirect3DDevice9 *volatile g_gfxDev;      /* the game's device (Windows' own, under any wrapper); not AddRef'd */
+static volatile LONG g_devGen;                   /* +1 per device made: callbacks get SLAM_GFX_DEVICE once per device */
+static IDirect3DStateBlock9 *g_gfxSB; static IDirect3DDevice9 *g_gfxSBDev;
+typedef HRESULT (WINAPI *Reset_t)(IDirect3DDevice9 *, D3DPRESENT_PARAMETERS *);
+static Reset_t o_Reset;
+static void *g_gfxResetFn; static int g_gfxResetHooked;
+static volatile LONG g_d3dOff;                   /* SLAM's Direct3D hooks are out */
+static int g_d3dInstalled;
+static HRESULT WINAPI gfx_Reset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *pp);
+
+/* api->d3d_on: "the game made Direct3D / its device" - called right inside the game's own calls, so a mod can hook
+   Direct3D functions without starting Direct3D itself at start-up (that loads the graphics driver: 1-3 s each) */
+#define D3D_MAX 16
+static struct { SlamMod *m; SlamGfxCb cb; void *user; } g_d3dReg[D3D_MAX];
+static volatile LONG g_d3dN;
+static IDirect3D9 *volatile g_d3dObj;            /* the game's IDirect3D9 (not AddRef'd) */
+static void d3d_fire(void *obj, int ev)
+{
+    int i, n = (int)g_d3dN;
+    for (i = 0; i < n; i++) if (g_d3dReg[i].cb) g_d3dReg[i].cb(obj, ev, g_d3dReg[i].user);
+}
+
+static void gfx_drop_sb(void) { if (g_gfxSB) { IDirect3DStateBlock9_Release(g_gfxSB); g_gfxSB = 0; g_gfxSBDev = 0; } }
+
+/* once per frame, before the real Present, on the thread that presents */
+static void gfx_frame(IDirect3DDevice9 *dev)
+{
+    IDirect3DSurface9 *bb = 0, *rt = 0; int i, n = (int)g_gfxN, any = 0;
+    if (g_gfxDev && dev != g_gfxDev) return;                 /* some other device (a tool's own): not the game's */
+    for (i = 0; i < n; i++) {                                /* a new device first: SLAM_GFX_DEVICE, outside any scene */
+        GfxReg *r = &g_gfx[i];
+        if (!r->live) continue;
+        any = 1;
+        if (r->gen != g_devGen) { r->gen = g_devGen; r->cb(dev, SLAM_GFX_DEVICE, r->user); }
+    }
+    if (!any || FAILED(IDirect3DDevice9_GetBackBuffer(dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return;
+    if (g_gfxSB && (g_gfxSBDev != dev || FAILED(IDirect3DStateBlock9_Capture(g_gfxSB)))) gfx_drop_sb();   /* reuse when it can */
+    if (!g_gfxSB) {
+        if (FAILED(IDirect3DDevice9_CreateStateBlock(dev, D3DSBT_ALL, &g_gfxSB))) { g_gfxSB = 0; IDirect3DSurface9_Release(bb); return; }
+        g_gfxSBDev = dev;
+    }
+    IDirect3DDevice9_GetRenderTarget(dev, 0, &rt);
+    IDirect3DDevice9_SetRenderTarget(dev, 0, bb);
+    if (SUCCEEDED(IDirect3DDevice9_BeginScene(dev))) {
+        for (i = 0; i < n; i++) if (g_gfx[i].live) g_gfx[i].cb(dev, SLAM_GFX_DRAW, g_gfx[i].user);
+        IDirect3DDevice9_EndScene(dev);
+    }
+    if (rt) { IDirect3DDevice9_SetRenderTarget(dev, 0, rt); IDirect3DSurface9_Release(rt); }
+    IDirect3DStateBlock9_Apply(g_gfxSB);                     /* every state back as the game had it */
+    IDirect3DSurface9_Release(bb);
+}
+
+static HRESULT WINAPI gfx_Reset(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *pp)
+{
+    HRESULT hr; int i, n = (int)g_gfxN, mine = !g_gfxDev || dev == g_gfxDev;
+    if (mine) {
+        gfx_drop_sb();                                       /* Reset fails while anything of ours is still alive */
+        for (i = 0; i < n; i++) if (g_gfx[i].live && g_gfx[i].gen == g_devGen) g_gfx[i].cb(dev, SLAM_GFX_RESET_BEFORE, g_gfx[i].user);
+    }
+    hr = o_Reset(dev, pp);
+    if (mine && SUCCEEDED(hr))
+        for (i = 0; i < n; i++) if (g_gfx[i].live && g_gfx[i].gen == g_devGen) g_gfx[i].cb(dev, SLAM_GFX_RESET_AFTER, g_gfx[i].user);
+    if (mine && FAILED(hr)) slog("gfx: Reset failed (%08X) - a mod may still hold video memory (D3DPOOL_DEFAULT) - release it in SLAM_GFX_RESET_BEFORE", (u32)hr);
+    return hr;
+}
+
+/* g_hookLock held */
+static void gfx_hook_reset(void)
+{
+    if (g_gfxResetHooked || !g_gfxResetFn || !g_gfxLive) return;
+    if (hook_add(&g_core, g_gfxResetFn, (void *)gfx_Reset, (void **)&o_Reset) == SLAM_OK) g_gfxResetHooked = 1;
+    else slog("gfx: Reset could not be hooked - mods are not told about Reset");
+}
+
+/* all of SLAM's Direct3D hooks out (list shown and no mod uses the graphics service); g_hookLock held */
+static void d3d_hooks_remove(void)
 {
     int i;
-    if (InterlockedExchange(&g_ovDone, 2) == 2) return;
     for (i = 0; i < g_ovNP; i++) hook_remove(&g_core, g_ovPFn[i], g_ovPThunk[i]);
     if (g_ovSCFn) hook_remove(&g_core, g_ovSCFn, (void *)ov_SCP);
-    if (g_ovCreateDev) hook_remove(&g_core, g_ovCreateDev, (void *)ov_CreateDevice);
-    if (g_ovD3DCreate) hook_remove(&g_core, g_ovD3DCreate, (void *)ov_D3DCreate9);
-    slog("overlay: mod list shown for %d s - SLAM's Direct3D hooks removed", g_ovMs / 1000);
+    if (!g_d3dN) {                                   /* d3d_on users: the game may make Direct3D / a device again */
+        if (g_ovCreateDev) hook_remove(&g_core, g_ovCreateDev, (void *)ov_CreateDevice);
+        if (g_ovD3DCreate) hook_remove(&g_core, g_ovD3DCreate, (void *)ov_D3DCreate9);
+    }
+    if (g_gfxResetHooked) { hook_remove(&g_core, g_gfxResetFn, (void *)gfx_Reset); g_gfxResetHooked = 0; }
+    gfx_drop_sb();
+    InterlockedExchange(&g_d3dOff, 1);
+}
+/* a mod asked for the graphics service after the hooks were taken out: put them back; g_hookLock held */
+static void d3d_hooks_restore(void)
+{
+    int i, ok = 0;
+    if (!g_d3dN) {
+        if (g_ovD3DCreate && hook_add(&g_core, g_ovD3DCreate, (void *)ov_D3DCreate9, (void **)&o_D3DCreate9) == SLAM_OK) ok++;
+        if (g_ovCreateDev && hook_add(&g_core, g_ovCreateDev, (void *)ov_CreateDevice, (void **)&o_CreateDevice) == SLAM_OK) ok++;
+    }
+    for (i = 0; i < g_ovNP; i++) if (hook_add(&g_core, g_ovPFn[i], g_ovPThunk[i], (void **)&o_P[i]) == SLAM_OK) ok++;
+    if (g_ovSCFn && hook_add(&g_core, g_ovSCFn, (void *)ov_SCP, (void **)&o_SCP) == SLAM_OK) ok++;
+    InterlockedExchange(&g_d3dOff, 0);
+    slog("gfx: SLAM's Direct3D hooks back in (%d)", ok);
+}
+
+/* list shown (or nothing to show) and no mod uses the graphics service: take every SLAM hook out of Direct3D again */
+static void ov_maybe_unhook(void)
+{
+    if (!g_ovDone || g_ovIn || g_gfxLive || g_d3dOff) return;
+    EnterCriticalSection(&g_hookLock);
+    if (!g_gfxLive && !g_d3dOff) {
+        d3d_hooks_remove();
+        slog("overlay: %s - SLAM's Direct3D hooks removed", g_ovTexShown ? "mod list shown" : "nothing to show");
+    }
+    LeaveCriticalSection(&g_hookLock);
 }
 
 /* ---- the hooks -------------------------------------------------------------------------------- */
 static void ov_frame(IDirect3DDevice9 *dev)                /* once per frame, before the real Present */
 {
-    if (g_ovDone || g_ovIn) return;
+    if (g_ovIn) return;
+    if (g_gfxLive) gfx_frame(dev);                          /* mods first, the SLAM list on top of them */
+    if (g_ovDone) return;
     ov_draw(dev);
     if (g_ovTex && GetTickCount() - g_ovT0 >= (DWORD)g_ovMs) {
         IDirect3DTexture9_Release(g_ovTex); g_ovTex = 0;
@@ -269,7 +400,7 @@ static HRESULT ov_pres(int i, IDirect3DDevice9 *dev, const RECT *a, const RECT *
     InterlockedIncrement(&g_ovIn);
     hr = o_P[i](dev, a, b, w, r);
     InterlockedDecrement(&g_ovIn);
-    if (g_ovDone == 1 && !g_ovIn) ov_finish();
+    if (g_ovDone && !g_ovIn) ov_maybe_unhook();
     return hr;
 }
 static HRESULT WINAPI ov_P0(IDirect3DDevice9 *d, const RECT *a, const RECT *b, HWND w, const RGNDATA *r) { return ov_pres(0, d, a, b, w, r); }
@@ -279,40 +410,62 @@ static HRESULT WINAPI ov_P3(IDirect3DDevice9 *d, const RECT *a, const RECT *b, H
 static HRESULT WINAPI ov_SCP(IDirect3DSwapChain9 *sc, const RECT *a, const RECT *b, HWND w, const RGNDATA *r, DWORD f)
 {
     HRESULT hr;
-    if (!g_ovDone && !g_ovIn) {
+    if (!g_ovIn && (!g_ovDone || g_gfxLive)) {
         IDirect3DDevice9 *dev = 0;
         if (SUCCEEDED(IDirect3DSwapChain9_GetDevice(sc, &dev)) && dev) { ov_frame(dev); IDirect3DDevice9_Release(dev); }
     }
     InterlockedIncrement(&g_ovIn);
     hr = o_SCP(sc, a, b, w, r, f);
     InterlockedDecrement(&g_ovIn);
-    if (g_ovDone == 1 && !g_ovIn) ov_finish();
+    if (g_ovDone && !g_ovIn) ov_maybe_unhook();
     return hr;
 }
 
 static HRESULT WINAPI ov_CreateDevice(IDirect3D9 *d3d, UINT ad, D3DDEVTYPE t, HWND w, DWORD f, D3DPRESENT_PARAMETERS *pp, IDirect3DDevice9 **out)
 {
     HRESULT hr = o_CreateDevice(d3d, ad, t, w, f, pp, out);
-    if (SUCCEEDED(hr) && out && *out && !g_ovDone) {
+    if (SUCCEEDED(hr) && out && *out) {
         void *fn = ((void **)*(void **)*out)[17];           /* IDirect3DDevice9::Present of THIS device */
         IDirect3DSwapChain9 *sc = 0;
         int i, have = 0;
         EnterCriticalSection(&g_hookLock);
-        if (!g_ovBuilt) { ov_build_list(); g_ovBuilt = 1; slog("overlay: device made (%ux%u)", pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0); }
-        for (i = 0; i < g_ovNP; i++) if (g_ovPFn[i] == fn) have = 1;
-        if (!have && g_ovNP < OV_MAXP) {
-            if (hook_add(&g_core, fn, g_ovPThunk[g_ovNP], (void **)&o_P[g_ovNP]) == SLAM_OK) {
-                g_ovPFn[g_ovNP++] = fn;
-                if (g_ovNP > 1) slog("overlay: this device has another Present (%d) - hooked too", g_ovNP);
-            } else if (!g_ovNP) slog("overlay: Present could not be hooked");
+        g_gfxDev = *out; InterlockedIncrement(&g_devGen);
+        if (!g_gfxResetFn) g_gfxResetFn = ((void **)*(void **)*out)[16];   /* IDirect3DDevice9::Reset */
+        if (!g_ovBuilt) {
+            compat_scan();                                  /* 1.2.0: every mod is in: look for problems now */
+            ov_build_list(); g_ovBuilt = 1; g_cpShown = 1;
+            slog("overlay: device made (%ux%u)", pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0);
+            if (ov_problems()) {
+                if (g_ovMs < 10000) g_ovMs = 10000;         /* problems: 10 s, time to read them */
+                if (!g_ovShow && g_ovProblems) slog("overlay: [Overlay] Show=0, but SLAM found problems - showing the list ([Overlay] ShowProblems=0 = never)");
+                else if (!g_ovShow) InterlockedExchange(&g_ovDone, 1);
+            } else if (!g_ovShow) InterlockedExchange(&g_ovDone, 1);
         }
-        if (!g_ovSCFn && SUCCEEDED(IDirect3DDevice9_GetSwapChain(*out, 0, &sc)) && sc) {   /* the swap chain's Present too */
-            void *sfn = ((void **)*(void **)sc)[3];
-            if (hook_add(&g_core, sfn, (void *)ov_SCP, (void **)&o_SCP) == SLAM_OK) g_ovSCFn = sfn;
-            IDirect3DSwapChain9_Release(sc);
+        {   /* always hooked here (taken out again below if nothing uses it): a mod that asks for graphics later gets it */
+            for (i = 0; i < g_ovNP; i++) if (g_ovPFn[i] == fn) have = 1;
+            if (!have && g_ovNP < OV_MAXP) {
+                if (hook_add(&g_core, fn, g_ovPThunk[g_ovNP], (void **)&o_P[g_ovNP]) == SLAM_OK) {
+                    g_ovPFn[g_ovNP++] = fn;
+                    if (g_ovNP > 1) slog("overlay: this device has another Present (%d) - hooked too", g_ovNP);
+                } else if (!g_ovNP) slog("overlay: Present could not be hooked");
+            }
+            if (!g_ovSCFn && SUCCEEDED(IDirect3DDevice9_GetSwapChain(*out, 0, &sc)) && sc) {   /* the swap chain's Present too */
+                void *sfn = ((void **)*(void **)sc)[3];
+                if (hook_add(&g_core, sfn, (void *)ov_SCP, (void **)&o_SCP) == SLAM_OK) g_ovSCFn = sfn;
+                IDirect3DSwapChain9_Release(sc);
+            }
+            gfx_hook_reset();
+            if (!g_ovNP && !g_ovSCFn) { slog("overlay: Present could not be hooked - no mod list, no mod drawing"); InterlockedExchange(&g_ovDone, 1); }
         }
-        if (!g_ovNP && !g_ovSCFn) { slog("overlay: Present could not be hooked - no mod list"); InterlockedExchange(&g_ovDone, 1); }
+        if (g_ovDone && !g_gfxLive && !g_d3dOff) {          /* nothing to show, no mod draws: out of Direct3D right away */
+            d3d_hooks_remove();
+            slog("overlay: nothing to show - SLAM's Direct3D hooks removed");
+        }
         LeaveCriticalSection(&g_hookLock);
+        /* d3d_on: the game's device, before the game uses it. Tiny windowed test devices (64x64 or less: other tools'
+           probes) are not passed on */
+        if (g_d3dN && !(pp && pp->Windowed && pp->BackBufferWidth && pp->BackBufferWidth <= 64 && pp->BackBufferHeight <= 64))
+            d3d_fire(*out, SLAM_D3D_DEVICE);
     }
     return hr;
 }
@@ -320,19 +473,21 @@ static HRESULT WINAPI ov_CreateDevice(IDirect3D9 *d3d, UINT ad, D3DDEVTYPE t, HW
 static IDirect3D9 *WINAPI ov_D3DCreate9(UINT sdk)
 {
     IDirect3D9 *d = o_D3DCreate9(sdk);
-    if (d && !g_ovCreateDev && !g_ovDone) {
-        slog("overlay: Direct3D 9 created - waiting for the device");
+    if (d && g_d3dN) { g_d3dObj = d; d3d_fire(d, SLAM_D3D_CREATED); }
+    if (d && !g_ovCreateDev && (!g_ovDone || g_gfxLive || g_d3dN)) {
         void *fn = ((void **)*(void **)d)[16];              /* IDirect3D9::CreateDevice */
+        slog("overlay: Direct3D 9 created - waiting for the device");
         if (hook_add(&g_core, fn, (void *)ov_CreateDevice, (void **)&o_CreateDevice) == SLAM_OK) g_ovCreateDev = fn;
     }
     return d;
 }
 
-/* game-ready: before the game creates Direct3D */
-static void overlay_install(void)
+/* game-ready (before the game creates Direct3D), or later when the first mod asks for the graphics service */
+static void d3d_install(void)
 {
     HMODULE d3d; void *fn;
-    if (!g_ovShow) { slog("overlay: off (SLAM.ini [Overlay] Show=0)"); return; }
+    if (g_d3dInstalled) return;
+    g_d3dInstalled = 1;
     {   /* ReShade / ENB / ASI-loader d3d9.dll: hook the Windows d3d9 under it, the wrapper is never touched */
         char why[400];
         d3d = d3d9_pick(why, sizeof why);
@@ -340,8 +495,69 @@ static void overlay_install(void)
     }
     fn = d3d ? (void *)GetProcAddress(d3d, "Direct3DCreate9") : 0;
     if (!fn || hook_add(&g_core, fn, (void *)ov_D3DCreate9, (void **)&o_D3DCreate9) != SLAM_OK) {
-        slog("overlay: Direct3DCreate9 could not be hooked - no mod list");
+        slog("overlay: Direct3DCreate9 could not be hooked - no mod list, no mod drawing");
         return;
     }
     g_ovD3DCreate = fn;
+}
+static void overlay_install(void)
+{
+    if (!g_ovShow && !g_ovProblems && !g_gfxLive && !g_d3dN) { slog("overlay: off (SLAM.ini [Overlay] Show=0, ShowProblems=0)"); InterlockedExchange(&g_ovDone, 1); return; }
+    if (!g_ovShow) slog("overlay: list off ([Overlay] Show=0) - shown only if SLAM finds a problem");
+    EnterCriticalSection(&g_hookLock);
+    d3d_install();
+    LeaveCriticalSection(&g_hookLock);
+}
+
+/* api->gfx_on / gfx_off */
+static int gfx_register(SlamMod *m, SlamGfxCb cb, void *user)
+{
+    int i, r = SLAM_OK;
+    EnterCriticalSection(&g_hookLock);
+    for (i = 0; i < g_gfxN; i++) if (g_gfx[i].live && g_gfx[i].cb == cb && g_gfx[i].user == user) { LeaveCriticalSection(&g_hookLock); return SLAM_ERR_ARGS; }
+    for (i = 0; i < g_gfxN && g_gfx[i].live; i++) ;                  /* reuse a slot of a removed callback */
+    if (i >= GFX_MAX) { LeaveCriticalSection(&g_hookLock); return SLAM_ERR_MEMORY; }
+    g_gfx[i].m = m; g_gfx[i].cb = cb; g_gfx[i].user = user; g_gfx[i].gen = 0;
+    InterlockedExchange(&g_gfx[i].live, 1);
+    if (i == g_gfxN) InterlockedIncrement(&g_gfxN);
+    InterlockedIncrement(&g_gfxLive);
+    if (g_d3dOff) d3d_hooks_restore();
+    else if (g_ready && !g_d3dInstalled) {
+        d3d_install();
+        if (!g_gfxDev) slog("gfx: %s asked for graphics after start-up; if the game already made its device, ask in SlamModStart or on_game_ready", owner_name(m));
+    }
+    gfx_hook_reset();
+    if (g_ready && !g_gfxDev && g_d3dInstalled && !g_ovD3DCreate) r = SLAM_ERR_HOOK;
+    LeaveCriticalSection(&g_hookLock);
+    slog("gfx: %s draws with SLAM's graphics service", owner_name(m));
+    return r;
+}
+static int gfx_unregister(SlamMod *m, SlamGfxCb cb, void *user)
+{
+    int i, r = SLAM_ERR_NOT_FOUND;
+    EnterCriticalSection(&g_hookLock);
+    for (i = 0; i < g_gfxN; i++)
+        if (g_gfx[i].live && g_gfx[i].m == m && g_gfx[i].cb == cb && g_gfx[i].user == user) {
+            InterlockedExchange(&g_gfx[i].live, 0); InterlockedDecrement(&g_gfxLive); r = SLAM_OK; break;
+        }
+    LeaveCriticalSection(&g_hookLock);
+    return r;    /* the hooks go when the next frame sees nobody uses them (ov_maybe_unhook) */
+}
+
+/* api->d3d_on */
+static int d3d_register(SlamMod *m, SlamGfxCb cb, void *user)
+{
+    int i; IDirect3D9 *now;
+    EnterCriticalSection(&g_hookLock);
+    for (i = 0; i < g_d3dN; i++) if (g_d3dReg[i].cb == cb && g_d3dReg[i].user == user) { LeaveCriticalSection(&g_hookLock); return SLAM_ERR_ARGS; }
+    if (g_d3dN >= D3D_MAX) { LeaveCriticalSection(&g_hookLock); return SLAM_ERR_MEMORY; }
+    g_d3dReg[g_d3dN].m = m; g_d3dReg[g_d3dN].user = user; g_d3dReg[g_d3dN].cb = cb;
+    InterlockedIncrement(&g_d3dN);
+    if (g_d3dOff) d3d_hooks_restore();
+    else if (g_ready && !g_d3dInstalled) d3d_install();
+    now = g_d3dObj;
+    LeaveCriticalSection(&g_hookLock);
+    slog("d3d: %s is told when the game makes Direct3D and its device", owner_name(m));
+    if (now) cb(now, SLAM_D3D_CREATED, user);           /* already made: right away */
+    return SLAM_OK;
 }

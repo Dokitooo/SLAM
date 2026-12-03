@@ -1,6 +1,8 @@
 LIBRARY user32.dll
 EXPORTS
     GetAsyncKeyState@4
+    GetForegroundWindow@0
+    GetWindowThreadProcessId@8
     MessageBoxA@16
     wsprintfA
     wvsprintfA@12

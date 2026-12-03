@@ -41,7 +41,7 @@
 #ifndef SLAM_H
 #define SLAM_H
 
-#define SLAM_API_VERSION 1          /* bump = new functions appended to SLAM_API */
+#define SLAM_API_VERSION 2          /* bump = new functions appended to SLAM_API (2 = SLAM 1.2.0) */
 #define SLAM_CALL __cdecl
 #ifdef __cplusplus
 #  define SLAM_EXTERN_C extern "C"
@@ -62,12 +62,41 @@ typedef struct SlamMod SlamMod;     /* opaque: "this mod", handed to SlamModStar
 
 typedef void (SLAM_CALL *SlamReadyCb)(void *user);
 
+/* API 2 (SLAM 1.2.0) - graphics service: SLAM calls this with one of the events below.
+   device = the game's IDirect3DDevice9 * (Windows' own device, under ReShade / ENB / SweetFX). */
+typedef void (SLAM_CALL *SlamGfxCb)(void *device, int event, void *user);
+#define SLAM_GFX_DEVICE        1    /* a (new) device: create your textures / fonts here (D3DPOOL_MANAGED survives Reset) */
+#define SLAM_GFX_DRAW          2    /* every frame, right before it is shown: draw your HUD / overlay now.
+                                       Already inside BeginScene/EndScene, the back buffer is the render target,
+                                       after the wrapper's effects. Set every state you need; SLAM puts ALL of them
+                                       back afterwards, so you cannot break the game's rendering. */
+#define SLAM_GFX_RESET_BEFORE  3    /* release everything you made in D3DPOOL_DEFAULT (else Reset fails) */
+#define SLAM_GFX_RESET_AFTER   4    /* make it again */
+/* api->d3d_on events (same callback type; object = the Direct3D object, not a frame) */
+#define SLAM_D3D_CREATED      10    /* object = the game's IDirect3D9 *, right after it made it */
+#define SLAM_D3D_DEVICE       11    /* object = the game's IDirect3DDevice9 *, inside CreateDevice, before the game
+                                       uses it: hook device functions here (api->hook on (*(void ***)dev)[slot]) */
+
+/* API 2 - file service: called for every file the GAME opens (CreateFileA/W of nba2k14.exe).
+   Return 0 = leave it. Return 1 after writing another full path into newPath (cap bytes) = the game opens that one. */
+typedef int (SLAM_CALL *SlamFileCb)(const char *path, char *newPath, unsigned cap, void *user);
+
+/* API 2 - notice levels for api->notice */
+#define SLAM_NOTE_INFO 0            /* grey line in the start-up list */
+#define SLAM_NOTE_WARN 1            /* amber: something will not work as expected */
+#define SLAM_NOTE_BAD  2            /* red: the mod (or part of it) will not work */
+
 typedef struct SLAM_ModInfo {
     unsigned    size;               /* sizeof(SLAM_ModInfo) */
     const char *name;               /* "BodyHook" - also the folder name SLAM\<name>\ */
     const char *version;            /* "1.20.0" */
     const char *author;
     unsigned    apiVersion;         /* SLAM_API_VERSION the mod was built with = the SLAM it needs */
+    /* --- optional, SLAM 1.2.0+ (older SLAMs ignore them; leave 0 if you don't need them) ------------------------
+       Comma lists of SLAM mod names, .asi file names or .dll names; "Name>=1.2.0" = at least that version.
+       SLAM shows a plain-words line at start when something is missing or clashes (and explains it in SLAM.log). */
+    const char *needs;              /* "BodyHook>=2.2, meter_core.dll" */
+    const char *conflicts;          /* "OldScoreboard.asi, OtherMod>=2.0" - "Name>=2.0": only versions BELOW 2.0 clash */
 } SLAM_ModInfo;
 
 typedef struct SLAM_API {
@@ -101,8 +130,8 @@ typedef struct SLAM_API {
     /* once the game's code is unpacked, on the game's main thread, before its own code runs;
        right away if that already happened. */
     int  (SLAM_CALL *on_game_ready)(SlamMod *m, SlamReadyCb cb, void *user);
-    /* SLAM itself only shows its mod list for a few seconds at start and then leaves Direct3D alone:
-       a mod that needs the device hooks it itself (with api->hook). */
+    /* SLAM itself only shows its mod list for a few seconds at start and then leaves Direct3D alone - unless a mod
+       uses the graphics service (api->gfx_on, API 2), the easy and safe way to draw. */
 
     /* --- misc ----------------------------------------------------------------------------- */
     int  (SLAM_CALL *find_mod)(const char *name, char *versionOut, unsigned cap); /* 1 = that SLAM mod runs */
@@ -118,6 +147,31 @@ typedef struct SLAM_API {
        doesn't import that function. Never write into the import table yourself. */
     int  (SLAM_CALL *hook_import)(SlamMod *m, const char *dll, const char *function, void *detour, void **original);
     int  (SLAM_CALL *unhook_import)(SlamMod *m, const char *dll, const char *function, void *detour);
+
+    /* --- API 2 (SLAM 1.2.0) - check with SLAM_HAS(api, gfx_on) etc. before use ------------------------------ */
+    /* Graphics service: draw on the game's screen without hooking Direct3D yourself. Works with ReShade / ENB /
+       SweetFX / Steam overlay and with other mods that hook the device (SLAM hooks Windows' d3d9 code, not the
+       vtable). Register in SlamModStart or in on_game_ready. Several mods: called in the order they registered. */
+    int  (SLAM_CALL *gfx_on)(SlamMod *m, SlamGfxCb cb, void *user);
+    int  (SLAM_CALL *gfx_off)(SlamMod *m, SlamGfxCb cb, void *user);
+    void *(SLAM_CALL *gfx_device)(void);                 /* the game's device (0 = not made yet). Use it ONLY inside a gfx callback */
+    /* File service: see / redirect the files the game opens (newest registered mod asked first, first answer wins) */
+    int  (SLAM_CALL *file_on)(SlamMod *m, SlamFileCb cb, void *user);
+    int  (SLAM_CALL *file_off)(SlamMod *m, SlamFileCb cb, void *user);
+    /* Game helpers (nba2k14.exe build 52202C7F; other builds: 0xFFFFFFFF / 0) */
+    unsigned (SLAM_CALL *game_mode)(void);               /* the number the game keeps at 01E85CD4 (changes with the game
+                                                            mode / practice type; log it to learn the values you need) */
+    void *(SLAM_CALL *team)(int away);                   /* team record of the current game: 0 = home, 1 = away.
+                                                            0 when there is none (menus) or it does not look valid */
+    int  (SLAM_CALL *key_down)(int vk);                  /* 1 = key held AND the game window is in front (no typing in
+                                                            Discord / the browser triggers your mod) */
+    /* One line in SLAM's start-up list + SLAM.log, e.g. "MyMod: hud.png missing - HUD off". Before the list is shown
+       it appears in it; later it only goes to SLAM.log. level: SLAM_NOTE_INFO / _WARN / _BAD. */
+    void (SLAM_CALL *notice)(SlamMod *m, int level, const char *text);
+    /* Told when the GAME makes Direct3D (SLAM_D3D_CREATED) and its device (SLAM_D3D_DEVICE). Use this instead of calling
+       Direct3DCreate9 / making a test device in SlamModStart just to find function addresses: that loads the graphics
+       driver at start-up and costs players 1-3 s of boot time per mod. Register in SlamModStart. No per-frame cost. */
+    int  (SLAM_CALL *d3d_on)(SlamMod *m, SlamGfxCb cb, void *user);
 } SLAM_API;
 
 #define SLAM_HAS(api, field) ((api)->size > (unsigned)(unsigned long)&((SLAM_API *)0)->field)
@@ -143,7 +197,12 @@ typedef struct SLAM_CoreInfo {
 /* mods declare themselves with this (once, in any .c file of the mod) */
 #define SLAM_MOD(NAME, VERSION, AUTHOR)                                                          \
     static const SLAM_ModInfo slam__info = { sizeof(SLAM_ModInfo), NAME, VERSION, AUTHOR,          \
-                                             SLAM_MOD_NEEDS_API };                                 \
+                                             SLAM_MOD_NEEDS_API, 0, 0 };                           \
+    SLAM_EXPORT const SLAM_ModInfo *SLAM_CALL SlamModInfo(void) { return &slam__info; }
+/* the same + what the mod needs / clashes with (SLAM 1.2.0 shows it; older SLAMs ignore it) */
+#define SLAM_MOD_EX(NAME, VERSION, AUTHOR, NEEDS, CONFLICTS)                                     \
+    static const SLAM_ModInfo slam__info = { sizeof(SLAM_ModInfo), NAME, VERSION, AUTHOR,          \
+                                             SLAM_MOD_NEEDS_API, NEEDS, CONFLICTS };               \
     SLAM_EXPORT const SLAM_ModInfo *SLAM_CALL SlamModInfo(void) { return &slam__info; }
 
 SLAM_EXPORT const SLAM_ModInfo *SLAM_CALL SlamModInfo(void);

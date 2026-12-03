@@ -23,7 +23,7 @@
  *
  * License: BSD-2-Clause. Hook engine: MinHook (BSD-2), vendored in third_party\minhook.
  */
-#define SLAM_VERSION "1.1.4"
+#define SLAM_VERSION "1.2.0"
 #define SLAM_KNOWN_EXE_TS 0x52202C7Fu          /* the nba2k14.exe build SLAM was made with */
 
 #define WIN32_LEAN_AND_MEAN
@@ -56,6 +56,8 @@ struct SlamMod {
     int fresh;                  /* 1.0.2: SLAM loaded it (it was not in the process before) */
     volatile LONG nHooks, nPatches;
     volatile LONG claim;        /* set once by whoever starts the mod */
+    char needs[160], conflicts[160];    /* 1.2.0: SlamModInfo.needs / .conflicts (SDK 2), "" if none */
+    DWORD startMs;              /* 1.2.0: how long its SlamModStart took */
     HANDLE logFile;
 };
 
@@ -76,15 +78,22 @@ static int exe_is_2k12(u32 ts) { return ts == 0x4F219A21u || ts == 0x4E63057Du |
 static void crash_late_init(void);
 static void dinput_load_real(void);
 static void overlay_install(void);
+/* 1.2.0 compat.inc: plain-words notices in the start-up list */
+enum { CP_INFO, CP_WARN, CP_BAD };
+static void compat_add(int level, const char *shortText, const char *detail);
+static void config_report(void);
 
 #include "util.inc"
 #include "log.inc"
 #include "folder.inc"
 #include "hooks.inc"
+#include "compat.inc"
 #include "graphics.inc"
 #include "loader.inc"
 #include "crash.inc"
 #include "overlay.inc"
+#include "settings.inc"
+#include "files.inc"
 #include "api.inc"
 
 /* ---- SLAM.ini ---------------------------------------------------------------------------------- */
@@ -124,13 +133,17 @@ static const char kDefaultIni[] =
     "[Overlay]\r\n"
     "; 1 = show the list of loaded mods at the top left when the game starts\r\n"
     "Show=1\r\n"
-    "; for how many seconds\r\n"
+    "; for how many seconds (10 when SLAM found a problem)\r\n"
     "Seconds=3\r\n"
+    "; 1 = still show the list when SLAM finds a problem (a mod missing something, two mods that clash...), even with Show=0\r\n"
+    "ShowProblems=1\r\n"
     "\r\n"
     "[Graphics]\r\n"
-    "; 1 = when the game folder has two graphics wrappers (ReShade/ENB as d3d9.dll AND as dxgi.dll), use only\r\n"
-    ";     d3d9.dll - two ReShades crash the game. Nothing is moved or deleted. 0 = load both\r\n"
-    "OneWrapper=1\r\n";
+    "; ReShade / ENB / SweetFX in the game folder as d3d9.dll and/or dxgi.dll:\r\n"
+    ";   Auto = only when BOTH are ReShade/ENB (two ReShades crash the game) the dxgi.dll one is kept off. Recommended.\r\n"
+    ";   Both = always load both (e.g. SweetFX d3d9.dll + dxgi.dll)     One = keep every graphics dxgi.dll off\r\n"
+    "; Nothing is ever moved or deleted. SLAM never changes this line - if it seems to change by itself, read SLAM.log.\r\n"
+    "Wrappers=Auto\r\n";
 
 static void ini_add(const char *sec, const char *key, const char *val)
 {
@@ -151,7 +164,12 @@ static void config_load(void)
     ini_add("Overlay", "Show", "1"); ini_add("Overlay", "Seconds", "3");
     ini_add("Crash", "TestKey", "Ctrl+F11"); ini_add("Crash", "TestCloses", "0");
     ini_add("Folder", "Ask", "1");
-    ini_add("Graphics", "OneWrapper", "1");
+    ini_add("Overlay", "ShowProblems", "1");
+    {   /* 1.2.0: Wrappers= replaces OneWrapper=. An old OneWrapper=0 keeps meaning "load both" */
+        char ow[8];
+        GetPrivateProfileStringA("Graphics", "OneWrapper", "", ow, sizeof(ow), g_iniPath);
+        ini_add("Graphics", "Wrappers", ow[0] == '0' ? "Both" : "Auto");
+    }
     GetPrivateProfileStringA("Mods", "LoadFirst", "", g_cfgLoadFirst, sizeof(g_cfgLoadFirst), g_iniPath);
     GetPrivateProfileStringA("Mods", "Disabled", "", g_cfgDisabled, sizeof(g_cfgDisabled), g_iniPath);
     crash_config(g_iniPath);
@@ -272,6 +290,7 @@ static void slam_start(HMODULE self)
     slog("SLAM %s (Script Loader & Add-on Manager for NBA 2K14), API %u", SLAM_VERSION, SLAM_API_VERSION);
     slog("SLAM file: %s", selfPath);
     slog("game:      %s", exe);
+    config_report();                /* 1.2.0: which SLAM.ini, what was read, problems with it */
     slog("exe build: %08X%s, %s", g_exeTs, g_exeTs == SLAM_KNOWN_EXE_TS ? " (known)" : exe_is_2k12(g_exeTs) ? " (NBA 2K12)" : " - UNKNOWN BUILD: mods made for the usual nba2k14.exe may not work",
          (*(u16 *)(base + nt + 0x16) & 0x20) ? "can use 4 GB (large-address-aware)" : "limited to 2 GB (not large-address-aware)");
     hooks_init();

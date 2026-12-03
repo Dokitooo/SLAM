@@ -13,6 +13,7 @@ static void s_cpy(char *d, const char *s, int max) { int i = 0; for (; s[i] && i
 static void s_cat(char *d, const char *s, int max) { int n = s_len(d); if (n < max) s_cpy(d + n, s, max - n); }
 static char s_lc(char c) { return (char)(c >= 'A' && c <= 'Z' ? c + 32 : c); }
 static int  s_ieq(const char *a, const char *b) { while (*a && s_lc(*a) == s_lc(*b)) { a++; b++; } return s_lc(*a) == s_lc(*b); }
+static int  b_same(const void *a, const void *b, int n) { const u8 *x = (const u8 *)a, *y = (const u8 *)b; while (n--) if (*x++ != *y++) return 0; return 1; }
 static int  memcmp_i(const char *a, const char *b, int n) { while (n--) { if (s_lc(*a) != s_lc(*b)) return 1; a++; b++; } return 0; }
 static const char *s_base(const char *p) { const char *b = p; for (; *p; p++) if (*p == '\\' || *p == '/') b = p + 1; return b; }
 /* "a.asi, b.asi" contains "B.ASI"? */

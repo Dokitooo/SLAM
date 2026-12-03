@@ -36,6 +36,7 @@ EXPORTS
     GetSystemDirectoryA@8
     GetThreadContext@8
     GetTickCount@0
+    GetWindowsDirectoryA@8
     GlobalMemoryStatusEx@4
     HeapAlloc@12
     HeapCreate@12
@@ -50,6 +51,7 @@ EXPORTS
     Module32First@8
     Module32Next@8
     MoveFileExA@12
+    MultiByteToWideChar@24
     OpenThread@12
     RaiseException@16
     ReadFile@20
@@ -63,11 +65,14 @@ EXPORTS
     SuspendThread@4
     Thread32First@8
     Thread32Next@8
+    TlsAlloc@0
+    TlsGetValue@4
+    TlsSetValue@8
     VirtualAlloc@16
     VirtualFree@12
     VirtualProtect@16
     VirtualQuery@12
     WaitForSingleObject@8
+    WideCharToMultiByte@32
     WriteFile@20
     WritePrivateProfileStringA@16
-    GetWindowsDirectoryA@8

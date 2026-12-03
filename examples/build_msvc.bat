@@ -5,6 +5,7 @@ setlocal
 cd /d "%~dp0"
 call :mod HelloSLAM HelloSLAM || goto :fail
 call :mod ModTemplate MyMod || goto :fail
+call :mod HudTemplate MyHud || goto :fail
 echo Built the examples in ..\bin\examples\
 exit /b 0
 
